@@ -1352,7 +1352,6 @@ class PreparedAttention:
         dependency = window_cache
         selected, candidates, candidate_counts = selection
         records = None
-        joined_query = False
         if self.ratio:
             geometry = indices.compressed(self.ratio)
             global_dep = None
@@ -1363,11 +1362,9 @@ class PreparedAttention:
             if self.selectors:
                 quantized_list = None
                 if self.concurrent_query is not None and self.concurrent_query.has_indexer:
-                    q_flat, iq_flat, index_weights, quantized_list = self.concurrent_query.finish(
+                    iq_flat, index_weights, quantized_list = self.concurrent_query.finish_indexer(
                         pending, window_cache, global_dependency=global_dep)
-                    query = q_flat.view(self.query_shape)
                     index_query = iq_flat.view(source.shape[0], 32, 128)
-                    joined_query = True
                 else:
                     index_query = self._project_index_q_with_rope(query_low, indices.angles[(True, 0)], source.shape[0])
                     index_weights = self.index_weight(source)
@@ -1391,7 +1388,7 @@ class PreparedAttention:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                     candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
                 dependency = selected
-        if self.concurrent_query is not None and not joined_query:
+        if self.concurrent_query is not None:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
         if self.dfly_indexed:
             attended = self.attention(query, indices.window_indices, indices.window_lengths,

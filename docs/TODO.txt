@@ -126,6 +126,12 @@
     pooled add-then-copy expressions can retain an extra device copy. Check
     Step 5 separately because its expert sum uses FP32 intermediates.
 
+[ ] Qualify overlap of sparse selection with query projection in complete
+    DeepSeek V4.1 exports. Compare exact selected IDs and attention output
+    against serial execution in matched TP4 PCIe exports and serving. Close
+    when matched TP4 PCIe export and serving runs pass parity and timing
+    validation.
+
 [ ] Validate vision and speculative temporary storage in complete exported cores
     across Qwen, GLM, DeepSeek V4, MiMo, Step, and Nemotron. Measure
     fixed memory and KV capacity with full catalogs and tensor parallelism;
