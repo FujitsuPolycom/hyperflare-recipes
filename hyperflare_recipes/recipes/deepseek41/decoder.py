@@ -932,7 +932,8 @@ class PreparedLayer:
                     runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta.1")
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids[:h], s.router.weights[:h], s.routed[:h], session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales)
+                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
+                reserve_sms=2)
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(s.ffn_hc.normalized[:h], weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",

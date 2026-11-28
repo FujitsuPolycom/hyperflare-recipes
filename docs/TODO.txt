@@ -177,6 +177,13 @@
     routes: compare inline reconstruction and separate expansion in complete
     graphs before adding a preparation override. See performance-work.md.
 
+[ ] Qualify the two-SM routed-expert reservation in DeepSeek V4.1
+    row-sharded PCIe DMA prefill. Export matching TP4 PCIe SM120 cores
+    with zero and two reserved SMs, verify partial chunks and prefix
+    continuation, and compare repeated native serving measurements. Close
+    when matched TP4 PCIe SM120 export and serving runs pass parity and
+    confirm no latency regression.
+
 [ ] Run DeepSeek V4 packed-context native replay with its checkpoint and measure
     exported V4/V4.1 cores with packed context projections. Compare GLM's
     shared-expert launch order when the configured checkpoint shards are available.
