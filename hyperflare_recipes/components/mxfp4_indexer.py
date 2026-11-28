@@ -4,15 +4,55 @@
 
 """Prepared MXFP4 sparse selection and hierarchical candidate sharing."""
 
-import torch
 from functools import partial
+import inspect
+
+import torch
 from b12x.attention import dsa_indexer as dsa
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, require_prepared
 from b12x.preparation.types import plan_from_handle
 
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.fixtures.mxfp4_indexer import acquire_inputs, benchmark_call
+
+
+def _bind_accepts_request_ids(fn) -> bool:
+    try:
+        return "request_ids" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def supports_wide_mxfp4_indexer() -> bool:
+    """Return True when the installed b12x MXFP4 indexer supports 2048-row batches.
+
+    Public ``request_ids`` binding on ``b12x.attention.dsa_indexer.bind`` landed
+    after the partitioned MXFP4 merge barrier fix and eight-query tiling, so its
+    presence guarantees 2048-row selector batches are safe on SM120.
+    """
+    return _bind_accepts_request_ids(dsa.bind)
+
+
+def supports_mxfp4_request_ids() -> bool:
+    """Return True when the installed b12x MXFP4 indexer binds ``request_ids``."""
+    if _bind_accepts_request_ids(dsa.bind):
+        return True
+    state_cls = getattr(dsa, "MXFP4PreparedState", None)
+    if state_cls is None:
+        try:
+            from b12x.attention.dsa_indexer._mxfp4_preparation import MXFP4PreparedState
+            state_cls = MXFP4PreparedState
+        except ImportError:
+            state_cls = None
+    return state_cls is not None and _bind_accepts_request_ids(state_cls.bind)
+
+
+def _state_uses_multiquery(state) -> bool:
+    return (
+        getattr(state, "multiquery_dense", None) is not None
+        or getattr(state, "multiquery_hierarchical", None) is not None
+    )
 
 
 @torch.library.custom_op("flare::index_quantize", mutates_args=("packed", "scales"))
@@ -39,8 +79,38 @@ def _write_fake(keys, cache, slots, handle):
 def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, cache: torch.Tensor,
             pages: torch.Tensor, lengths: torch.Tensor, active: torch.Tensor, output: torch.Tensor,
             scratch: torch.Tensor, candidates: torch.Tensor | None, counts: torch.Tensor | None,
-            candidates_out: torch.Tensor | None, counts_out: torch.Tensor | None, handle: int) -> None:
-    binding = dsa.bind(plan_from_handle(handle), scratch=scratch, q_mxfp4=query, q_scales=scales,
+            candidates_out: torch.Tensor | None, counts_out: torch.Tensor | None,
+            request_ids: torch.Tensor | None, handle: int) -> None:
+    plan = plan_from_handle(handle)
+    if request_ids is not None:
+        state = require_prepared(plan, "attention.dsa_indexer", query.device)
+        if not _state_uses_multiquery(state):
+            raise RuntimeError(
+                "request_ids binding requires a multiquery MXFP4 indexer state; "
+                "bind caller-owned per-token pages with request_ids=None instead"
+            )
+        if _bind_accepts_request_ids(dsa.bind):
+            binding = dsa.bind(
+                plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
+                query_weights=weights, index_k_cache=cache, page_table=pages,
+                cache_lengths=lengths, active_width=active, output_indices=output,
+                candidate_indices=candidates, candidate_lengths=counts,
+                candidate_output=candidates_out, candidate_output_lengths=counts_out,
+                request_ids=request_ids,
+            )
+            dsa.run(binding)
+        else:
+            runtime_binding = state.bind(
+                scratch=scratch, q_mxfp4=query, q_scales=scales,
+                query_weights=weights, index_k_cache=cache, page_table=pages,
+                cache_lengths=lengths, active_width=active, output_indices=output,
+                candidate_indices=candidates, candidate_lengths=counts,
+                candidate_output=candidates_out, candidate_output_lengths=counts_out,
+                request_ids=request_ids,
+            )
+            state.run(runtime_binding)
+        return
+    binding = dsa.bind(plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
         query_weights=weights, index_k_cache=cache, page_table=pages, cache_lengths=lengths,
         active_width=active, output_indices=output, candidate_indices=candidates, candidate_lengths=counts,
         candidate_output=candidates_out, candidate_output_lengths=counts_out)
@@ -49,14 +119,34 @@ def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ca
 
 @_select.register_fake
 def _select_fake(query, scales, weights, cache, pages, lengths, active, output, scratch,
-                 candidates, counts, candidates_out, counts_out, handle):
+                 candidates, counts, candidates_out, counts_out, request_ids, handle):
     pass
 
 
 class PreparedMXFP4Indexer:
     def __init__(self, query, weights, cache, pages, lengths, active, output, *, page_size,
                  session, name, workspace, candidates=None, counts=None, candidates_out=None, counts_out=None,
-                 buffers=None, mode="decode"):
+                 request_ids=None, token_pages=None, buffers=None, mode="decode"):
+        self.has_request_ids = request_ids is not None
+        self.uses_multiquery = False
+        self._device = query.device
+        if request_ids is not None:
+            if not supports_mxfp4_request_ids():
+                raise ValueError("request_ids requires b12x MXFP4 indexer request_ids support")
+            if pages.ndim != 2 or pages.shape[0] < 1:
+                raise ValueError("request_ids requires a non-empty 2D page_table")
+            if (request_ids.ndim != 1 or request_ids.shape[0] != query.shape[0]
+                    or request_ids.dtype != torch.int32 or request_ids.device != query.device
+                    or not request_ids.is_contiguous()):
+                raise ValueError("request_ids must be contiguous int32 [rows] on the query device")
+        if token_pages is not None and (
+            token_pages.ndim != 2
+            or token_pages.shape != (query.shape[0], pages.shape[1])
+            or token_pages.dtype != torch.int32
+            or token_pages.device != query.device
+        ):
+            raise ValueError("token_pages must be int32 [rows, blocks] on the query device")
+        self.token_pages = token_pages
         self.query, self.cache, self.output = query, cache, output
         # Each call quantizes the query into these before selecting, so a graph's `buffers` may hold them.
         packed, scales = (*query.shape[:-1], 64), (*query.shape[:-1], 4)
@@ -74,6 +164,8 @@ class PreparedMXFP4Indexer:
             index_k_cache=cache, page_table=pages, cache_lengths=lengths, active_width=active,
             output_indices=output, candidate_indices=candidates, candidate_lengths=counts,
             candidate_output=candidates_out, candidate_output_lengths=counts_out)
+        if request_ids is not None:
+            self.arguments["request_ids"] = request_ids
         self.plan = dsa.plan(caps, invocation=dsa.invocation_from_tensors(caps, **self.arguments))
         self.workspace = workspace
 
@@ -82,7 +174,7 @@ class PreparedMXFP4Indexer:
         def prepare(state):
             scratch = planned_scratch(state.layout.scratch_specs(), workspace)
             inputs = acquire_inputs(state, declaration, session)
-            arguments = inputs.arguments
+            arguments = inputs.bind_arguments(state)
             binding = state.bind(scratch=scratch, **arguments)
             def run():
                 state.quantize_query(inputs.query, q_mxfp4=arguments["q_mxfp4"], q_scales=arguments["q_scales"])
@@ -93,8 +185,15 @@ class PreparedMXFP4Indexer:
             benchmark_call=partial(benchmark_call, arguments=declaration, session=session, workspace=workspace)),))
         register_finalizer(session, self.rebind, workspace=workspace)
 
+    def _resolve_multiquery(self) -> bool:
+        if not self.has_request_ids:
+            return False
+        state = require_prepared(self.plan, "attention.dsa_indexer", self._device)
+        return _state_uses_multiquery(state)
+
     def rebind(self):
         self.scratch = planned_scratch(self.plan.scratch_specs(), self.workspace)
+        self.uses_multiquery = self._resolve_multiquery()
 
     def write_keys(self, keys, slots):
         _write(keys, self.cache, slots, self.plan.handle)
@@ -107,12 +206,32 @@ class PreparedMXFP4Indexer:
         return self
 
     def _finalize_functional(self):
+        self.uses_multiquery = self._resolve_multiquery()
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.query = self.output = self.packed = self.scales = self.arguments = self.workspace = self.scratch = None
+        self.token_pages = None
 
     def __call__(self, query=None, weights=None, pages=None, lengths=None, active=None, *,
-                 candidates=None, counts=None, quantized=None):
+                 candidates=None, counts=None, quantized=None, request_ids=None, token_pages=None):
         if self.arguments is None:
+            if not self.has_request_ids and request_ids is not None:
+                raise ValueError("indexer request_ids must match the prepared contract")
+            if self.uses_multiquery:
+                if request_ids is None:
+                    raise ValueError("indexer request_ids must match the prepared contract")
+                active_pages, active_request_ids = pages, request_ids
+            elif request_ids is not None:
+                if token_pages is not None:
+                    active_pages, active_request_ids = token_pages, None
+                elif pages.shape[0] == 1:
+                    active_pages, active_request_ids = pages, None
+                else:
+                    raise ValueError(
+                        "non-multiquery MXFP4 indexer requires caller-owned per-token pages "
+                        "(pass token_pages or pages=token_page_table with request_ids=None)"
+                    )
+            else:
+                active_pages, active_request_ids = pages, None
             def allocate(name):
                 layout = self.layouts[name]
                 if layout is None:
@@ -126,13 +245,21 @@ class PreparedMXFP4Indexer:
             output = allocate("output_indices")
             candidates_out, counts_out = allocate("candidate_output"), allocate("candidate_output_lengths")
             scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
-            _select(packed, scales, weights, self.cache, pages, lengths, active, output, scratch,
-                    candidates, counts, candidates_out, counts_out, self.plan.handle)
+            _select(packed, scales, weights, self.cache, active_pages, lengths, active, output, scratch,
+                    candidates, counts, candidates_out, counts_out, active_request_ids, self.plan.handle)
             return output if candidates_out is None else (output, candidates_out, counts_out)
         _quantize(self.query, self.packed, self.scales, self.plan.handle)
         a = self.arguments
-        _select(self.packed, self.scales, a["query_weights"], self.cache, a["page_table"],
+        if self.has_request_ids and not self.uses_multiquery:
+            eager_pages = self.token_pages if self.token_pages is not None else a["page_table"]
+            if eager_pages.shape[0] not in (1, self.query.shape[0]):
+                raise ValueError("non-multiquery eager MXFP4 indexer requires token_pages or broadcast page_table")
+            eager_request_ids = None
+        else:
+            eager_pages = a["page_table"]
+            eager_request_ids = a.get("request_ids")
+        _select(self.packed, self.scales, a["query_weights"], self.cache, eager_pages,
             a["cache_lengths"], a["active_width"], self.output, self.scratch,
             a["candidate_indices"], a["candidate_lengths"], a["candidate_output"],
-            a["candidate_output_lengths"], self.plan.handle)
+            a["candidate_output_lengths"], eager_request_ids, self.plan.handle)
         return self.output

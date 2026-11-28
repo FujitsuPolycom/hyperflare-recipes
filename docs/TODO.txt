@@ -122,6 +122,15 @@
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps
     before changing shared storage lowering.
 
+[ ] Qualify the 2048-row MXFP4 selector in DeepSeek V4.1 after advancing
+    FlashInfer to include the partitioned merge barriers and public
+    request-ID binding. Compare exact selected IDs across indexer batch
+    boundaries, partial packed verification rows, and dense and
+    hierarchical single-request width-eight verification. Measure matched
+    TP4 SM120 PCIe export and serving. Close when the advanced FlashInfer
+    pin and matched TP4 SM120 PCIe export and serving pass parity and
+    timing checks.
+
 [ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
     pooled add-then-copy expressions can retain an extra device copy. Check
     Step 5 separately because its expert sum uses FP32 intermediates.
