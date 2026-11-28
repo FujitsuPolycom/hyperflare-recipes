@@ -35,7 +35,7 @@ def kernel_cases():
         selected = torch.full((batch, words), -88.)
         v._distribution_masses[(1, batch * width)](p, q, partials,
             LOCAL=vocabulary, WIDTH=width, BLOCKS=1, BLOCK=64)
-        v._selected_records[(batch,)](offset, p, q, drafts, partials, selected,
+        v._selected_records[(batch,)](offset, p, q, drafts, partials, None, None, selected, None, None, None,
             LOCAL=vocabulary, WIDTH=width, BLOCKS=1, PAD=1, WORDS=words)
         plane = words // 4
         assert selected[:, 2 * plane:2 * plane + width].eq(1).all()
