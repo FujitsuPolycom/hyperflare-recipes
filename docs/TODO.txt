@@ -97,6 +97,13 @@
     after all 111 graphs capture. Preserve bounded package loading and validate
     the complete package through native serving.
 
+[ ] Qualify the dedicated fused mHC AllReduce cluster selector in
+    DeepSeek V4.1 after advancing the FlashInfer pin to expose it.
+    Measure matched TP4 SM120 PCIe exports and verify capture and replay
+    across the four-to-five-token cluster transition. Close when the
+    advanced FlashInfer pin and matched TP4 SM120 PCIe export and
+    serving runs pass parity and performance validation.
+
 [ ] Size DeepSeek V4 and MiMo one-shot all-reduce channels from their actual
     callers; prefills of at least 1024 rows use separate DMA channels. Preserve
     MiMo's full-prefill context-gather capacity when separating those bounds.
