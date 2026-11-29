@@ -95,12 +95,19 @@ def test_layer_consumes_standalone_router_results_with_runtime_image_mask():
 
 
 @pytest.mark.parametrize("mode", ["decode", "verify", "draft", "prefill"])
-def test_layer_wires_live_counts_to_router_for_decode_verify_and_draft(monkeypatch, mode):
+@pytest.mark.parametrize("has_live_counts", [False, True])
+@pytest.mark.parametrize("pipelined_ffn", [False, True])
+def test_layer_wires_live_counts_to_router(monkeypatch, mode, has_live_counts, pipelined_ffn):
+    if pipelined_ffn and mode != "prefill":
+        return
     scratch = decoder.Scratch.allocate(8, 1, 4, "meta")
     router_init = []
 
     class Component:
         plan = object()
+        up_projection = SimpleNamespace(plan=object())
+        activation_plan = object()
+        down_projection = SimpleNamespace(plan=object())
 
         def functional(self, **kwargs):
             return self
@@ -109,8 +116,8 @@ def test_layer_wires_live_counts_to_router_for_decode_verify_and_draft(monkeypat
         router_init.append(kwargs)
         return Component()
 
-    for name in ("PreparedMHC", "PreparedAttention", "PreparedAllReduce", "UnquantizedProjection",
-                 "PreparedRoutedExperts", "PreparedMLP", "PreparedMHCPost"):
+    for name in ("PreparedMHC", "PreparedAttention", "PreparedAllReduce", "ConcurrentAllReduce",
+                 "UnquantizedProjection", "PreparedRoutedExperts", "PreparedMLP", "PreparedMHCPost"):
         monkeypatch.setattr(decoder, name, lambda *args, **kwargs: Component())
     monkeypatch.setattr(decoder, "PreparedRouter", fake_router)
     monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
@@ -120,16 +127,18 @@ def test_layer_wires_live_counts_to_router_for_decode_verify_and_draft(monkeypat
     weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
         vision_correction=None, router=None, correction=None, experts=None, shared=None))
     live_counts = torch.empty(2, dtype=torch.int32, device="meta")
-    metadata = SimpleNamespace(token_ids=torch.empty(8, device="meta"), live_counts=live_counts)
+    metadata = SimpleNamespace(token_ids=torch.empty(8, device="meta"))
+    if has_live_counts:
+        metadata.live_counts = live_counts
     layer = decoder.PreparedLayer(3, weights, None, scratch, metadata,
         SimpleNamespace(config=SimpleNamespace(text=text)), None,
         shard=SimpleNamespace(world_size=4), mode=mode, runtime=None, coordinator=None,
-        session=object(), name="layer", workspace=SimpleNamespace(overlap=False), carry=False, defer_post=True)
-    expected = mode in ("decode", "verify", "draft")
-    assert layer.has_valid_tokens == expected
+        session=object(), name="layer", workspace=SimpleNamespace(overlap=False), carry=False,
+        defer_post=True, pipelined_ffn=pipelined_ffn)
+    assert layer.has_valid_tokens == has_live_counts
     assert len(router_init) == 1
     actual_valid = router_init[0]["num_valid_tokens"]
-    if expected:
+    if has_live_counts:
         assert actual_valid.shape == (1,) and actual_valid.dtype == torch.int32
     else:
         assert actual_valid is None
@@ -228,3 +237,112 @@ def test_layer_split_mhc_activation_tracks_b12x_support(monkeypatch, rows, mode)
     expected = mode in ("decode", "verify", "draft") and rows <= _split_lagged.SPLIT_LAGGED_MAX_TOKENS
     assert layer.split_mhc is expected
     assert len(split_calls) == (2 if expected else 0)
+
+def test_pipelined_ffn_layer_clamps_valid_tokens_per_microbatch():
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.engram = layer.concurrent_shared = layer.boundary = layer.post = None
+    layer.pipelined_ffn = True
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.defer_mlp_b = False
+    layer.half_tokens = 4
+    layer.has_image_mask = True
+    layer.has_valid_tokens = True
+
+    layer.attention_hc = lambda source, **kwargs: (source, source, source, source)
+    layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
+    layer.att_reduce_0 = lambda source, **kwargs: source
+    layer.cr_att_1 = SimpleNamespace(start=lambda x, **kw: x, finish=lambda p, d: p)
+    layer.cr_mlp_0 = SimpleNamespace(start=lambda x, **kw: x, finish=lambda p, d: p)
+    layer.cr_mlp_1 = SimpleNamespace(start=lambda x, **kw: x, finish=lambda p, d: p)
+    layer.ffn_hc = lambda source, *args, **kwargs: (source, source, source, source)
+    layer.router_projection = lambda source: source
+    observed = []
+
+    def route(logits, *, image_mask, num_valid_tokens=None):
+        observed.append((
+            image_mask.tolist(),
+            None if num_valid_tokens is None else num_valid_tokens.tolist(),
+            None if num_valid_tokens is None else num_valid_tokens.dtype,
+        ))
+        rows = logits.shape[0]
+        return SimpleNamespace(
+            ids=torch.zeros((rows, 1), dtype=torch.int32),
+            weights=torch.ones((rows, 1), dtype=torch.float32),
+            selected_logits=logits[:, :1],
+        )
+
+    layer.router = route
+    layer.experts = lambda source, ids, weights, **kwargs: source
+    layer.shared = lambda source: torch.zeros_like(source)
+
+    residual = torch.ones((8, 2), dtype=torch.float32)
+    tokens = torch.tensor([1, 129280, 2, 3, 129281, 4, 5, 6])
+    selection = (torch.zeros((8, 1), dtype=torch.int32), None, None)
+
+    for live, expected_a, expected_b in ((-1, 0, 0), (0, 0, 0), (3, 3, 0), (4, 4, 0), (6, 4, 2), (8, 4, 4), (10, 4, 4)):
+        observed.clear()
+        meta = SimpleNamespace(token_ids=tokens, live_counts=torch.tensor([live, int(live > 0)], dtype=torch.int32))
+        layer((residual,), torch.zeros((8, 4)), meta, None, selection)
+        assert observed == [
+            ([False, True, False, False], [expected_a], torch.int32),
+            ([True, False, False, False], [expected_b], torch.int32),
+        ]
+
+    observed.clear()
+    layer.has_valid_tokens = False
+    meta_without_counts = SimpleNamespace(token_ids=tokens)
+    layer((residual,), torch.zeros((8, 4)), meta_without_counts, None, selection)
+    assert observed == [
+        ([False, True, False, False], None, None),
+        ([True, False, False, False], None, None),
+    ]
+
+
+def test_split_mhc_layer_passes_num_valid_tokens_before_prequant_experts():
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.engram = layer.concurrent_shared = layer.boundary = layer.post = None
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.split_mhc = True
+    layer.has_valid_tokens = True
+    layer.has_image_mask = False
+
+    pending = SimpleNamespace(pre_out=torch.zeros((4, 4)))
+    layer.attention_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+        start_sinkhorn=lambda *args: pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
+    layer.attention_reduce = lambda source, **kwargs: source
+    prequant_v = torch.ones((4, 4), dtype=torch.uint8)
+    prequant_s = torch.ones((4, 1), dtype=torch.uint8)
+    layer.ffn_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], args[0], prequant_v, prequant_s),
+        start_sinkhorn=lambda *args: pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    layer.router_projection = lambda source: source
+    seen = []
+
+    def route(logits, *, image_mask, num_valid_tokens):
+        seen.append(("route", image_mask, num_valid_tokens.tolist()))
+        return SimpleNamespace(ids=torch.zeros((4, 1), dtype=torch.int32),
+                               weights=torch.ones((4, 1), dtype=torch.float32),
+                               selected_logits=logits[:, :1])
+
+    def experts(source, ids, weights, **kwargs):
+        seen.append(("experts", kwargs["prequant_a_values"] is prequant_v, kwargs["prequant_a_scales"] is prequant_s))
+        return source
+
+    layer.router = route
+    layer.experts = experts
+    layer.shared = lambda source: torch.zeros_like(source)
+    layer.mlp_reduce = lambda source, **kwargs: source
+
+    meta = SimpleNamespace(token_ids=torch.zeros(4, dtype=torch.int64),
+                           live_counts=torch.tensor([3, 1], dtype=torch.int32))
+    layer((torch.ones((4, 4)),), torch.zeros((4, 4)), meta, None, (torch.zeros((4, 1), dtype=torch.int32), None, None))
+    assert seen == [("route", None, [3]), ("experts", True, True)]

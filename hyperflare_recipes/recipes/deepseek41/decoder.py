@@ -1030,11 +1030,13 @@ class PreparedLayer:
             self.router_projection = UnquantizedProjection(ffn_hc_scratch.normalized, weights.experts.router,
                 s.router_logits[:h], session=session, name=name + ".router")
             router_scratch = s.router.rows(h)
+            self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
             self.router = PreparedRouter(s.router_logits[:h], router_scratch, session=session, name=name + ".topk",
                 score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
                 image_correction_bias=weights.experts.vision_correction if self.image_mask is not None else None,
-                image_mask=None if self.image_mask is None else self.image_mask[:h])
+                image_mask=None if self.image_mask is None else self.image_mask[:h],
+                num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
                 workspace=workspace, router_plan=self.router.plan)
@@ -1095,10 +1097,7 @@ class PreparedLayer:
             )
             self.router_projection = UnquantizedProjection(s.ffn_hc.normalized, weights.experts.router, s.router_logits,
                 session=session, name=name + ".router")
-            self.has_valid_tokens = (
-                mode in ("decode", "verify", "draft")
-                and getattr(metadata, "live_counts", None) is not None
-            )
+            self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
             self.router = PreparedRouter(s.router_logits, s.router, session=session, name=name + ".topk",
                 score_func=text["scoring_func"], renormalize=text["norm_topk_prob"],
                 routed_scaling_factor=text["routed_scaling_factor"], correction_bias=weights.experts.correction,
@@ -1968,9 +1967,11 @@ class PreparedLayer:
             next_mix_a = torch.empty_like(attn_mix_a)
             res_a, post_a, comb_a, norm_a = self.ffn_hc(
                 att_a, res_a, post_a, comb_a, pre_mix=attn_mix_a, pre_out=next_mix_a)
+            valid = metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None
             mask_a = None if image_mask is None else image_mask[:h]
             logits_a = self.router_projection(norm_a)
-            route_a = self.router(logits_a, image_mask=mask_a)
+            route_a_kwargs = {"num_valid_tokens": valid.clamp(0, h).to(torch.int32)} if valid is not None else {}
+            route_a = self.router(logits_a, image_mask=mask_a, **route_a_kwargs)
             routed_a = self.experts(norm_a, route_a.ids, route_a.weights, router_logits=logits_a,
                 selected_logits=route_a.selected_logits, image_mask=mask_a)
             if getattr(self.shared, "supports_residual", False):
@@ -1986,7 +1987,8 @@ class PreparedLayer:
                 att_b, res_b, post_b, comb_b, pre_mix=attn_mix_b, pre_out=next_mix_b)
             mask_b = None if image_mask is None else image_mask[h:]
             logits_b = self.router_projection(norm_b)
-            route_b = self.router(logits_b, image_mask=mask_b)
+            route_b_kwargs = {"num_valid_tokens": (valid - h).clamp(0, h).to(torch.int32)} if valid is not None else {}
+            route_b = self.router(logits_b, image_mask=mask_b, **route_b_kwargs)
             routed_b = self.experts(norm_b, route_b.ids, route_b.weights, router_logits=logits_b,
                 selected_logits=route_b.selected_logits, image_mask=mask_b)
             if getattr(self.shared, "supports_residual", False):
