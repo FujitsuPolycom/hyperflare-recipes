@@ -21,6 +21,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.skipif(
+    not mxfp4_indexer.supports_mxfp4_request_ids(),
+    reason="requires public b12x dsa.bind request_ids support",
+)
 @pytest.mark.parametrize("hierarchical", [False, True], ids=["B2_mq_dense", "B2_mq_hier"])
 @torch.no_grad()
 def test_mxfp4_indexer_request_ids_cudagraph_zero_hidden_allocs(hierarchical):

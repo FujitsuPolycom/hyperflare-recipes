@@ -12,6 +12,10 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
+_MAX_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
+_KEYS_CHUNK_BYTES = 16 * 1024 * 1024
+
+
 class Inputs:
     def __init__(self, state, original):
         caps = state.caps
@@ -25,20 +29,39 @@ class Inputs:
                                  device=device, generator=generator) * .2
         state.quantize_query(self.query, q_mxfp4=a["q_mxfp4"], q_scales=a["q_scales"])
         a["query_weights"].normal_(std=1 / 64, generator=generator)
-        a["index_k_cache"] = torch.empty((pages, page_size * 68), dtype=torch.uint8, device=device)
-        keys = torch.randn((pages * page_size, 128), dtype=torch.bfloat16, device=device, generator=generator) * .2
-        state.write_index_keys(keys, index_k_cache=a["index_k_cache"],
-                               slot_mapping=torch.arange(pages * page_size, device=device))
-        a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+        page_bytes = page_size * 68
+        num_requests = int(a["page_table"].shape[0])
+        distinct_request_pages = a.get("request_ids") is not None and num_requests > 1
+        if distinct_request_pages:
+            max_pool_pages = max(pages, num_requests, _MAX_BENCHMARK_CACHE_BYTES // page_bytes)
+            pool_pages = min(num_requests * pages, max_pool_pages)
+        else:
+            pool_pages = pages
+        a["index_k_cache"] = torch.empty((pool_pages, page_bytes), dtype=torch.uint8, device=device)
+        chunk_pages = max(1, min(pool_pages, _KEYS_CHUNK_BYTES // (page_size * 128 * 2)))
+        for start_page in range(0, pool_pages, chunk_pages):
+            end_page = min(pool_pages, start_page + chunk_pages)
+            count = (end_page - start_page) * page_size
+            keys = torch.randn((count, 128), dtype=torch.bfloat16, device=device, generator=generator) * .2
+            slots = torch.arange(start_page * page_size, end_page * page_size, device=device)
+            state.write_index_keys(keys, index_k_cache=a["index_k_cache"], slot_mapping=slots)
         self.expanded_page_table = None
-        if a.get("request_ids") is not None:
+        if distinct_request_pages:
+            step = pool_pages // num_requests
+            req_bases = torch.arange(num_requests, dtype=torch.int32, device=device) * step
+            a["page_table"].copy_(
+                (req_bases[:, None] + torch.arange(pages, dtype=torch.int32, device=device)[None]) % pool_pages
+            )
             rows = a["request_ids"].shape[0]
-            num_requests = a["page_table"].shape[0]
             a["request_ids"].copy_(
                 (torch.arange(rows, dtype=torch.int32, device=device) * num_requests) // max(rows, 1)
             )
-            if num_requests not in (1, rows):
+            if num_requests != rows:
                 self.expanded_page_table = a["page_table"][a["request_ids"].long()].contiguous()
+        else:
+            a["page_table"].copy_(torch.arange(pages, dtype=torch.int32, device=device)[None])
+            if a.get("request_ids") is not None:
+                a["request_ids"].zero_()
         a["active_width"].fill_(pages * page_size)
         if a["candidate_indices"] is not None:
             width = a["candidate_indices"].shape[1]

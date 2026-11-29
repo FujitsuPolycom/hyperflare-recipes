@@ -52,7 +52,7 @@ from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, RECIPE
-from .attention import INDEXER_QUERY_ROWS
+from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
 from .decoder import PreparedDecoder, Scratch, DraftScratch
 from .dfly2 import PreparedDFly2Context, PreparedDFly2Draft
@@ -910,6 +910,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "kv_bytes": pages * bytes_per_page, "completion_output_bytes": completion.nbytes, "operator_scratch_bytes": arena.nbytes,
         "graphs": len(graphs), "prefill_capacities": config.prefill_capacities,
         "indexer_query_rows": INDEXER_QUERY_ROWS,
+        "hierarchical_indexer_query_rows": HIERARCHICAL_INDEXER_QUERY_ROWS,
         "free_device_bytes": free, "total_device_bytes": total, "headroom_bytes": config.headroom_bytes,
         "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
         "tuning": tuning, "compiled_decoder": config.compile_decoder}

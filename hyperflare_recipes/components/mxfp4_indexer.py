@@ -35,17 +35,8 @@ def supports_wide_mxfp4_indexer() -> bool:
 
 
 def supports_mxfp4_request_ids() -> bool:
-    """Return True when the installed b12x MXFP4 indexer binds ``request_ids``."""
-    if _bind_accepts_request_ids(dsa.bind):
-        return True
-    state_cls = getattr(dsa, "MXFP4PreparedState", None)
-    if state_cls is None:
-        try:
-            from b12x.attention.dsa_indexer._mxfp4_preparation import MXFP4PreparedState
-            state_cls = MXFP4PreparedState
-        except ImportError:
-            state_cls = None
-    return state_cls is not None and _bind_accepts_request_ids(state_cls.bind)
+    """Return True when public ``b12x.attention.dsa_indexer.bind`` accepts ``request_ids``."""
+    return _bind_accepts_request_ids(dsa.bind)
 
 
 def _state_uses_multiquery(state) -> bool:
@@ -83,32 +74,23 @@ def _select(query: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ca
             request_ids: torch.Tensor | None, handle: int) -> None:
     plan = plan_from_handle(handle)
     if request_ids is not None:
+        if not supports_mxfp4_request_ids():
+            raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
         state = require_prepared(plan, "attention.dsa_indexer", query.device)
         if not _state_uses_multiquery(state):
             raise RuntimeError(
                 "request_ids binding requires a multiquery MXFP4 indexer state; "
                 "bind caller-owned per-token pages with request_ids=None instead"
             )
-        if _bind_accepts_request_ids(dsa.bind):
-            binding = dsa.bind(
-                plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
-                query_weights=weights, index_k_cache=cache, page_table=pages,
-                cache_lengths=lengths, active_width=active, output_indices=output,
-                candidate_indices=candidates, candidate_lengths=counts,
-                candidate_output=candidates_out, candidate_output_lengths=counts_out,
-                request_ids=request_ids,
-            )
-            dsa.run(binding)
-        else:
-            runtime_binding = state.bind(
-                scratch=scratch, q_mxfp4=query, q_scales=scales,
-                query_weights=weights, index_k_cache=cache, page_table=pages,
-                cache_lengths=lengths, active_width=active, output_indices=output,
-                candidate_indices=candidates, candidate_lengths=counts,
-                candidate_output=candidates_out, candidate_output_lengths=counts_out,
-                request_ids=request_ids,
-            )
-            state.run(runtime_binding)
+        binding = dsa.bind(
+            plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
+            query_weights=weights, index_k_cache=cache, page_table=pages,
+            cache_lengths=lengths, active_width=active, output_indices=output,
+            candidate_indices=candidates, candidate_lengths=counts,
+            candidate_output=candidates_out, candidate_output_lengths=counts_out,
+            request_ids=request_ids,
+        )
+        dsa.run(binding)
         return
     binding = dsa.bind(plan, scratch=scratch, q_mxfp4=query, q_scales=scales,
         query_weights=weights, index_k_cache=cache, page_table=pages, cache_lengths=lengths,
@@ -132,7 +114,7 @@ class PreparedMXFP4Indexer:
         self._device = query.device
         if request_ids is not None:
             if not supports_mxfp4_request_ids():
-                raise ValueError("request_ids requires b12x MXFP4 indexer request_ids support")
+                raise ValueError("request_ids requires public b12x dsa.bind request_ids support")
             if pages.ndim != 2 or pages.shape[0] < 1:
                 raise ValueError("request_ids requires a non-empty 2D page_table")
             if (request_ids.ndim != 1 or request_ids.shape[0] != query.shape[0]

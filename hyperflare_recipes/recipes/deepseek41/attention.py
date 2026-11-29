@@ -58,7 +58,16 @@ def indexer_query_rows() -> int:
 
 
 # Bound indexer workspace while amortizing prefill selection launches.
+# Dense encoder layers (< candidate_source) use tiny partial scratch and widen
+# to 2048 rows when supported; hierarchical layers (>= candidate_source) stay
+# capped at 512 rows so scored_prefill4096 never bloats permanent scratch.
 INDEXER_QUERY_ROWS = indexer_query_rows()
+HIERARCHICAL_INDEXER_QUERY_ROWS = 512
+
+
+def indexer_query_rows_for_layer(layer: int, candidate_source: int) -> int:
+    """Return the per-selector query row bound for ``layer``."""
+    return indexer_query_rows() if layer < candidate_source else HIERARCHICAL_INDEXER_QUERY_ROWS
 
 
 @dataclass(frozen=True)
@@ -616,15 +625,18 @@ def _should_use_request_page_table(
     idx_tokens: int,
     num_requests: int,
     width_cap: int,
+    page_table_stride0: int = 1,
 ) -> bool:
     """Return True when verify/draft indexing should pass [B, blocks] pages with request_ids."""
+    max_query_rows = indexer_query_rows_for_layer(layer, candidate_source)
     return (
         mode in ("verify", "draft")
         and not row_shard_attention
         and supports_mxfp4_request_ids()
         and layer <= candidate_source
-        and 16 <= idx_tokens <= INDEXER_QUERY_ROWS
+        and 16 <= idx_tokens <= max_query_rows
         and 2 <= num_requests < idx_tokens
+        and page_table_stride0 != 0
         and width_cap > 512
         and (layer < candidate_source or (width_cap + 7) // 8 <= 32768)
     )
@@ -635,6 +647,7 @@ class PreparedAttention:
     q_b_dense_rope = False
     index_query_fused_rope = False
     index_query_dense_rope = False
+    use_request_page_table = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -848,6 +861,8 @@ class PreparedAttention:
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
                 compress_tokens=self.half_tokens if self.row_shard_attention else None)
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
+        self.candidate_source = config.text["candidate_source_layer_id"]
+        self.indexer_query_rows = indexer_query_rows_for_layer(layer, self.candidate_source)
         self.use_request_page_table = False
         if "index_q" in weights:
             idx_tokens = self.shard_tokens if self.row_shard_attention else tokens
@@ -857,7 +872,7 @@ class PreparedAttention:
                 examples=examples, example_role="attention.index_query")
             self.index_weight = UnquantizedProjection(source[:idx_tokens], weights["index_weights"],
                 scratch.index_weights[:idx_tokens], session=session, name=f"{name}.index_weight")
-            candidate_source = config.text["candidate_source_layer_id"]
+            candidate_source = self.candidate_source
             if layer >= candidate_source and scratch.candidates.shape[0] < idx_tokens:
                 raise ValueError("hierarchical selection exceeds candidate row capacity")
             index_page_size = 128 // self.ratio
@@ -871,14 +886,15 @@ class PreparedAttention:
                 idx_tokens=idx_tokens,
                 num_requests=num_requests,
                 width_cap=width_cap,
+                page_table_stride0=metadata.page_table.stride(0),
             )
             decl_request_ids = (
                 metadata.requests[:idx_tokens].clamp(0, num_requests - 1).to(torch.int32).contiguous()
                 if self.use_request_page_table
                 else None
             )
-            for first in range(0, idx_tokens, INDEXER_QUERY_ROWS):
-                last = min(idx_tokens, first + INDEXER_QUERY_ROWS)
+            for first in range(0, idx_tokens, self.indexer_query_rows):
+                last = min(idx_tokens, first + self.indexer_query_rows)
                 candidates = {}
                 if layer == candidate_source:
                     candidates = dict(candidates_out=scratch.candidates[first:last], counts_out=scratch.candidate_counts[first:last])
@@ -942,10 +958,9 @@ class PreparedAttention:
                 index_query=self.index_query if overlap_indexer else None,
                 index_weight=self.index_weight if overlap_indexer else None,
                 selectors=self.selectors if overlap_indexer else (),
-                selector_rows=INDEXER_QUERY_ROWS)
+                selector_rows=self.indexer_query_rows)
 
         self.query_shape = (prefix_tokens, query_buf.shape[1], query_buf.shape[2])
-        self.candidate_source = config.text["candidate_source_layer_id"]
         self.q_b_fused_rope = False
         self.q_b_dense_rope = False
         self.index_query_fused_rope = False
@@ -1235,9 +1250,12 @@ class PreparedAttention:
             else:
                 active = geometry.active_width
             outputs = []
+            step = getattr(self, "indexer_query_rows", None)
+            if step is None:
+                step = indexer_query_rows_for_layer(self.layer, self.candidate_source)
             for ordinal, selector in enumerate(self.selectors):
-                first = ordinal * INDEXER_QUERY_ROWS
-                last = min(self.shard_tokens, first + INDEXER_QUERY_ROWS)
+                first = ordinal * step
+                last = min(self.shard_tokens, first + step)
                 outputs.append(selector(iq_sh[first:last], iw_sh[first:last],
                                         pt_sh[first:last], len_sh[first:last], active))
             sel_sh = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
@@ -1326,9 +1344,12 @@ class PreparedAttention:
                 index_weights = self.index_weight(source)
                 index_weights.mul_(128 ** -.5 * 32 ** -.5)
                 outputs, candidate_outputs, count_outputs = [], [], []
+                step = getattr(self, "indexer_query_rows", None)
+                if step is None:
+                    step = indexer_query_rows_for_layer(self.layer, self.candidate_source)
                 for ordinal, selector in enumerate(self.selectors):
-                    first = ordinal * INDEXER_QUERY_ROWS
-                    last = min(source.shape[0], first + INDEXER_QUERY_ROWS)
+                    first = ordinal * step
+                    last = min(source.shape[0], first + step)
                     result = selector(index_query[first:last], index_weights[first:last],
                         m.token_page_table[first:last], geometry.lengths[first:last], geometry.active_width,
                         candidates=None if self.layer <= self.candidate_source else candidates[first:last],
@@ -1425,7 +1446,8 @@ class PreparedAttention:
                     index_query = self._project_index_q_with_rope(query_low, indices.angles[(True, 0)], source.shape[0])
                     index_weights = self.index_weight(source)
                     index_weights.mul_(128 ** -.5 * 32 ** -.5)
-                use_req_any = self.use_request_page_table and any(
+                use_req_table = getattr(self, "use_request_page_table", False)
+                use_req_any = use_req_table and any(
                     getattr(sel, "uses_multiquery", False) for sel in self.selectors
                 )
                 selector_req_ids = (
@@ -1434,10 +1456,13 @@ class PreparedAttention:
                     else None
                 )
                 outputs, candidate_outputs, count_outputs = [], [], []
+                step = getattr(self, "indexer_query_rows", None)
+                if step is None:
+                    step = indexer_query_rows_for_layer(self.layer, self.candidate_source)
                 for ordinal, selector in enumerate(self.selectors):
-                    first = ordinal * INDEXER_QUERY_ROWS
-                    last = min(source.shape[0], first + INDEXER_QUERY_ROWS)
-                    use_req = self.use_request_page_table and getattr(selector, "uses_multiquery", False)
+                    first = ordinal * step
+                    last = min(source.shape[0], first + step)
+                    use_req = use_req_table and getattr(selector, "uses_multiquery", False)
                     result = selector(index_query[first:last], index_weights[first:last],
                         m.page_table if use_req else m.token_page_table[first:last],
                         geometry.lengths[first:last], geometry.active_width,
