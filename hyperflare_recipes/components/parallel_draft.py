@@ -715,6 +715,14 @@ class PreparedParallelDraftRound:
                         base = draft_logits[:, o.logit_offset:o.logit_offset + w - 1]
                         scores = torch.empty_like(draft_logits)[:, o.logit_offset:o.logit_offset + w - 1]
                     copy_kwargs = dict(copy_active=copy_active, copy_tokens=copy_tokens) if fused_copy else {}
+                    step_gates = (
+                        self.full_proposal.prepare_proposal_step_gates(
+                            limits, valid=valid, tokens=drafts, **conf_kw
+                        )
+                        if getattr(self.full_proposal, "step_gated", False)
+                        else None
+                    )
+                    step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
                     for index in range(proposal_steps):
                         state, logits = self.recurrent.step(state, markov_token,
@@ -724,7 +732,7 @@ class PreparedParallelDraftRound:
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
-                            **conf_kw, **copy_kwargs)
+                            **conf_kw, **copy_kwargs, **step_gate_kwargs)
                         if copy_active is not None and not fused_copy:
                             drafts[:, index].copy_(torch.where(copy_active[:, index], copy_tokens[:, index], drafts[:, index]))
                         markov_token = drafts[:, index].clone()
@@ -738,11 +746,20 @@ class PreparedParallelDraftRound:
                             copy_active=copy_active, copy_tokens=copy_tokens, **conf_kw)
                         copy_applied = True
                     elif copy_active is not None:
+                        step_gates = (
+                            self.full_proposal.prepare_proposal_step_gates(
+                                limits, valid=valid, tokens=drafts, **conf_kw
+                            )
+                            if getattr(self.full_proposal, "step_gated", False)
+                            else None
+                        )
+                        step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
                         proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
                         for index in range(proposal_steps):
                             self.full_proposal.run_step(index, base, drafts, pending=markov_token,
                                 seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
-                                tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits, **conf_kw)
+                                tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,
+                                **conf_kw, **step_gate_kwargs)
                             drafts[:, index].copy_(torch.where(copy_active[:, index], copy_tokens[:, index], drafts[:, index]))
                     else:
                         self.full_proposal.run(base, drafts, pending=markov_token, seeds=seed, offsets=base_offset,

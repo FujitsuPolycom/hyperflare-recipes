@@ -33,7 +33,7 @@ def kernel_cases():
         offset = torch.zeros(1, dtype=torch.int32)
         partials = torch.full((batch, width, 3, 1), -77.)
         selected = torch.full((batch, words), -88.)
-        v._distribution_masses[(1, batch * width)](p, q, partials,
+        v._distribution_masses[(1, batch * width)](p, q, partials, None,
             LOCAL=vocabulary, WIDTH=width, BLOCKS=1, BLOCK=64)
         v._selected_records[(batch,)](offset, p, q, drafts, partials, None, None, selected, None, None, None,
             LOCAL=vocabulary, WIDTH=width, BLOCKS=1, PAD=1, WORDS=words)
@@ -42,6 +42,47 @@ def kernel_cases():
         assert selected[:, :width - 1].eq(1).all()
         assert selected[:, plane:plane + width - 1].eq(1).all()
         assert selected[:, 3 * plane:3 * plane + width - 1].eq(1).all()
+
+        # Verify HAS_LIMITS=True masks inactive and bonus-step q/qmass slots (even when poisoned with NaN).
+        for limit in sorted({1, min(9, width), width}):
+            lim_vec = torch.tensor([limit, 0], dtype=torch.int32)
+            p_lim = torch.full((batch, width, vocabulary), float("nan"))
+            q_lim = torch.full((batch, width - 1, vocabulary), float("nan"))
+            pmass_lim = torch.full((batch, width, 1), float("nan"))
+            qmass_lim = torch.full((batch, width - 1, 1), float("nan"))
+            for col in range(limit):
+                p_lim[0, col].zero_()
+                p_lim[0, col, col + 1] = 1.0
+                pmass_lim[0, col, 0] = 1.0
+                if col < limit - 1:
+                    q_lim[0, col].zero_()
+                    q_lim[0, col, col + 1] = 1.0
+                    qmass_lim[0, col, 0] = 1.0
+            partials_lim = torch.full((batch, width, 3, 1), -77.0)
+            v._distribution_masses[(1, batch * width)](
+                p_lim, q_lim, partials_lim, lim_vec,
+                LOCAL=vocabulary, WIDTH=width, BLOCKS=1, BLOCK=64, HAS_LIMITS=True,
+            )
+            for precomputed in (False, True):
+                selected_lim = torch.full((batch, words), -88.0)
+                v._selected_records[(batch,)](
+                    offset, p_lim, q_lim, drafts, partials_lim,
+                    pmass_lim if precomputed else None,
+                    qmass_lim if precomputed else None,
+                    selected_lim, lim_vec, None, None,
+                    LOCAL=vocabulary, WIDTH=width, BLOCKS=1, PAD=1, WORDS=words,
+                    PRECOMPUTED_MASSES=precomputed, HAS_LIMITS=True,
+                )
+                assert torch.isfinite(selected_lim).all()
+                assert selected_lim[0, 2 * plane:2 * plane + limit].eq(1).all()
+                assert selected_lim[0, 2 * plane + limit:2 * plane + width].eq(0).all()
+                assert selected_lim[0, :limit - 1].eq(1).all()
+                assert selected_lim[0, limit - 1:width].eq(0).all()
+                assert selected_lim[0, plane:plane + limit - 1].eq(1).all()
+                assert selected_lim[0, plane + limit - 1:plane + width].eq(0).all()
+                assert selected_lim[0, 3 * plane:3 * plane + limit - 1].eq(1).all()
+                assert selected_lim[0, 3 * plane + limit - 1:3 * plane + width].eq(0).all()
+                assert selected_lim[1].eq(0).all()
 
         residual = torch.zeros((batch, width, words))
         residual[:, :, 1] = 0

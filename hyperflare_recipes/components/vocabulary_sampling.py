@@ -27,6 +27,72 @@ _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 
 
 @triton.jit
+def _prepare_proposal_step_gates(
+    Limits,
+    Valid,
+    Tokens,
+    Confidence,
+    StepGates,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    BATCH: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ACTIVE_STEPS: tl.constexpr,
+    BATCH_PAD: tl.constexpr,
+    STEP_PAD: tl.constexpr,
+    CAPACITY: tl.constexpr = 1,
+    RUNNING: tl.constexpr = 1,
+    HAS_CONFIDENCE: tl.constexpr = False,
+    HAS_LIVENESS: tl.constexpr = False,
+):
+    """Compute per-step proposal execution gates and clear inactive slots.
+
+    When ``HAS_LIVENESS`` is set, non-live rows (``row >= LiveRows``, invalid
+    or duplicate slots, generation mismatch, or ``Status != RUNNING``) are
+    masked to zero limits (zero drafts) even if stale nonzero values remain in
+    ``Limits``. Callers must still zero inactive ``token_limits`` passed to
+    downstream verification so skipped proposal buffers are never read.
+    """
+    row = tl.arange(0, BATCH_PAD)
+    step = tl.arange(0, STEP_PAD)
+    row_ok = row < BATCH
+    if HAS_LIVENESS:
+        live_rows = tl.load(LiveRows)
+        slot = tl.load(Slots + row, row_ok, other=-1).to(tl.int64)
+        safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+        selected = (
+            row_ok
+            & (row < live_rows)
+            & (live_rows >= 0)
+            & (live_rows <= BATCH)
+            & (slot >= 0)
+            & (slot < CAPACITY)
+        )
+        selected = selected & (
+            tl.load(Generation + safe, row_ok, other=-1) == tl.load(Generations + row, row_ok, other=-2)
+        )
+        sharing = tl.sum((selected[None, :] & (slot[:, None] == slot[None, :])).to(tl.int32), 1)
+        row_live = selected & (sharing <= 1) & (tl.load(Status + safe, row_ok, other=-1) == RUNNING)
+    else:
+        row_live = row_ok
+    limits = tl.where(row_live, tl.load(Limits + row, row_ok, other=0), 0)
+    drafts = tl.minimum(tl.maximum(limits - 1, 0), ACTIVE_STEPS)
+    max_drafts = tl.max(tl.where(row_ok, drafts, 0), 0)
+    gate_val = tl.where(step < max_drafts, 1, 0).to(tl.int32)
+    # 4-int32 (16-byte) stride keeps every per-step gate view 16-byte aligned.
+    tl.store(StepGates + step * 4, gate_val, step < ACTIVE_STEPS)
+    inactive = row_ok[:, None] & (step[None, :] < WIDTH) & (step[None, :] >= drafts[:, None])
+    idx = row[:, None] * WIDTH + step[None, :]
+    tl.store(Valid + idx, False, mask=inactive)
+    tl.store(Tokens + idx, 0, mask=inactive)
+    if HAS_CONFIDENCE:
+        tl.store(Confidence + idx, 0.0, mask=inactive)
+
+
+@triton.jit
 def _score_tiles(
     VocabularyOffset,
     Logits,
@@ -52,6 +118,7 @@ def _score_tiles(
     Limits,
     SampleIndices,
     SampleLimits,
+    Gate,
     logit_row_stride,
     logit_step_stride,
     hist_stride,
@@ -73,7 +140,11 @@ def _score_tiles(
     BLOCK: tl.constexpr,
     HAS_LIMITS: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
+    HAS_GATE: tl.constexpr = False,
 ):
+    if HAS_GATE:
+        if tl.load(Gate) == 0:
+            return
     tile, lane_row = tl.program_id(0), tl.program_id(1)
     position = STEP if SAMPLE else lane_row % WIDTH
     request_row = lane_row if SAMPLE else lane_row // WIDTH
@@ -184,6 +255,7 @@ def _score_tiles_markov_batched(
     Seeds,
     Offsets,
     Limits,
+    Gate,
     logit_row_stride,
     logit_step_stride,
     hist_stride,
@@ -205,8 +277,12 @@ def _score_tiles_markov_batched(
     BLOCK: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     HAS_LIMITS: tl.constexpr = False,
+    HAS_GATE: tl.constexpr = False,
 ):
     """Multi-row Tensor-Core Markov proposal scorer sharing Head loads across ROWS_PER_CTA requests."""
+    if HAS_GATE:
+        if tl.load(Gate) == 0:
+            return
     tile = tl.program_id(0)
     r_base = tl.program_id(1) * ROWS_PER_CTA
     cols = tl.arange(0, 16)
@@ -330,7 +406,10 @@ def _score_tiles_markov_batched(
 
 
 @triton.jit
-def _softmax_records(Partials, Summary, BLOCKS: tl.constexpr, PAD: tl.constexpr):
+def _softmax_records(Partials, Summary, Gate, BLOCKS: tl.constexpr, PAD: tl.constexpr, HAS_GATE: tl.constexpr = False):
+    if HAS_GATE:
+        if tl.load(Gate) == 0:
+            return
     row = tl.program_id(0)
     tile = tl.arange(0, PAD)
     base = Partials + row * 6 * BLOCKS + tile
@@ -388,6 +467,7 @@ def _finish_distribution(
     CopyTokens,
     SampleIndices,
     SampleLimits,
+    Gate,
     LOCAL: tl.constexpr,
     VOCAB: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -405,7 +485,11 @@ def _finish_distribution(
     HAS_CONFIDENCE: tl.constexpr = False,
     HAS_COPY: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
+    HAS_GATE: tl.constexpr = False,
 ):
+    if HAS_GATE:
+        if tl.load(Gate) == 0:
+            return
     tile, distribution = tl.program_id(0), tl.program_id(1)
     row = distribution if SAMPLE else distribution // WIDTH
     position = STEP if SAMPLE else distribution % WIDTH
@@ -507,14 +591,18 @@ def _finish_distribution(
 
 @triton.jit
 def _distribution_masses(
-    P, Q, Partials, LOCAL: tl.constexpr, WIDTH: tl.constexpr, BLOCKS: tl.constexpr, BLOCK: tl.constexpr
+    P, Q, Partials, Limits, LOCAL: tl.constexpr, WIDTH: tl.constexpr,
+    BLOCKS: tl.constexpr, BLOCK: tl.constexpr, HAS_LIMITS: tl.constexpr = False,
 ):
     tile, distribution = tl.program_id(0), tl.program_id(1)
     row, step = distribution // WIDTH, distribution % WIDTH
     col = tile * BLOCK + tl.arange(0, BLOCK)
-    p = tl.load(P + distribution * LOCAL + col, col < LOCAL, other=0.0)
+    limit = tl.load(Limits + row) if HAS_LIMITS else WIDTH
+    step_active = (step < limit) if HAS_LIMITS else True
+    p = tl.load(P + distribution * LOCAL + col, (col < LOCAL) & step_active, other=0.0)
     q = tl.full((BLOCK,), 0.0, tl.float32)
-    if step < WIDTH - 1:
+    draft_active = (step < WIDTH - 1) & ((step < limit - 1) if HAS_LIMITS else True)
+    if draft_active:
         q = tl.load(Q + (row * (WIDTH - 1) + step) * LOCAL + col, col < LOCAL, other=0.0)
     invalid = (
         tl.sum(((p < 0) | (q < 0) | (p != p) | (q != q) | (p == float("inf")) | (q == float("inf"))).to(tl.int32), 0)
@@ -930,15 +1018,24 @@ class PreparedVocabularySoftmax:
         self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
         self.embedding, self.head, self.scale, self.pending = embedding, values, scale, pending
         self.seeds, self.offsets, self.tokens, self.sample = seeds, offsets, tokens, sample
+        self.step_gated = bool(sample and self.has_token_limits and self.width > 1)
         summary_rows = b if sample else b * w
+        scratch_spec = dict(
+            partials=((summary_rows, 6, blocks), torch.float32),
+            summary=((summary_rows, SUMMARY_WORDS), torch.float32),
+            gathered=((summary_rows, world * SUMMARY_WORDS), torch.float32),
+        )
+        if self.step_gated:
+            scratch_spec["step_gates"] = ((self.width, 4), torch.int32)
         self.scratch = bind_scratch(
-            dict(
-                partials=((summary_rows, 6, blocks), torch.float32),
-                summary=((summary_rows, SUMMARY_WORDS), torch.float32),
-                gathered=((summary_rows, world * SUMMARY_WORDS), torch.float32),
-            ),
+            scratch_spec,
             device=device,
             workspace=workspace,
+        )
+        self._step_gate_views = (
+            tuple(self.scratch["step_gates"][i, :1] for i in range(self.active_steps))
+            if self.step_gated
+            else ()
         )
         self.gather = PreparedAllGather(
             self.scratch["summary"],
@@ -947,7 +1044,9 @@ class PreparedVocabularySoftmax:
             session=session,
             coordinator=coordinator,
             name=name + ".statistics",
+            has_gate=self.step_gated,
         )
+        self.step_gate_kernel = None
         self.steps = None
 
     def prepare(self):
@@ -957,10 +1056,38 @@ class PreparedVocabularySoftmax:
         blocks = triton.cdiv(local, 256)
         use_batched_markov = self.markov and self.sample and b >= 2 and self.head.shape[1] >= 64
         rows_per_cta = min(b, 8) if use_batched_markov else 1
+        if self.step_gated:
+            self.step_gate_kernel = prepare_triton(
+                _prepare_proposal_step_gates,
+                (
+                    self.limits,
+                    self.valid,
+                    self.tokens,
+                    self.confidence,
+                    s["step_gates"],
+                    self.slots,
+                    self.generations,
+                    self.live_rows,
+                    state.generation,
+                    state.status,
+                ),
+                (1, 1, 1),
+                BATCH=b,
+                WIDTH=w,
+                ACTIVE_STEPS=self.active_steps,
+                BATCH_PAD=triton.next_power_of_2(b),
+                STEP_PAD=triton.next_power_of_2(w),
+                CAPACITY=state.capacity,
+                RUNNING=RUNNING,
+                HAS_CONFIDENCE=self.has_confidence,
+                HAS_LIVENESS=True,
+                num_warps=4,
+            )
         steps = []
         logit_step_stride = 0 if self.has_indices else self.logits.stride(1)
         for step in range(self.active_steps if self.sample else 1):
             summary_rows = b if self.sample else b * w
+            step_gate_arg = self._step_gate_views[step] if self.step_gated else None
             score_prefix_args = (
                 self.vocabulary_offset,
                 self.logits,
@@ -1008,13 +1135,14 @@ class PreparedVocabularySoftmax:
                 STEP=step,
                 BLOCK=256,
                 HAS_LIMITS=self.has_token_limits,
+                HAS_GATE=self.step_gated,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
             if use_batched_markov:
                 score = prepare_triton(
                     _score_tiles_markov_batched,
-                    (*score_prefix_args, *score_stride_args),
+                    (*score_prefix_args, step_gate_arg, *score_stride_args),
                     (blocks, triton.cdiv(b, rows_per_cta), 1),
                     ROWS_PER_CTA=rows_per_cta,
                     **score_kwargs,
@@ -1022,17 +1150,18 @@ class PreparedVocabularySoftmax:
             else:
                 score = prepare_triton(
                     _score_tiles,
-                    (*score_prefix_args, self.sample_indices, self.sample_limits, *score_stride_args),
+                    (*score_prefix_args, self.sample_indices, self.sample_limits, step_gate_arg, *score_stride_args),
                     (blocks, summary_rows, 1),
                     HAS_INDICES=self.has_indices,
                     **score_kwargs,
                 )
             summary = prepare_triton(
                 _softmax_records,
-                (s["partials"], s["summary"]),
+                (s["partials"], s["summary"], step_gate_arg),
                 (summary_rows, 1, 1),
                 BLOCKS=blocks,
                 PAD=triton.next_power_of_2(blocks),
+                HAS_GATE=self.step_gated,
                 num_warps=4,
             )
             normalize = prepare_triton(
@@ -1056,6 +1185,7 @@ class PreparedVocabularySoftmax:
                     self.copy_tokens,
                     self.sample_indices,
                     self.sample_limits,
+                    step_gate_arg,
                 ),
                 (blocks, summary_rows, 1),
                 LOCAL=local,
@@ -1075,6 +1205,7 @@ class PreparedVocabularySoftmax:
                 HAS_CONFIDENCE=self.has_confidence,
                 HAS_COPY=self.has_copy,
                 HAS_INDICES=self.has_indices,
+                HAS_GATE=self.step_gated,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -1093,6 +1224,13 @@ class PreparedVocabularySoftmax:
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()
                              if value is not None}
         names = {id(value): name for name, value in values.items() if value is not None}
+        for i, view in enumerate(self._step_gate_views):
+            names[id(view)] = f"step_gate_{i}"
+        if self.step_gate_kernel is not None:
+            op = self.step_gate_kernel
+            op.local_slots = tuple((index, names[id(value)]) for index, value in enumerate(op.args)
+                                   if id(value) in names)
+            op.args = tuple(None if id(value) in names else value for value in op.args)
         for operations in self.steps:
             for operation in operations:
                 operation.local_slots = tuple((index, names[id(value)]) for index, value in enumerate(operation.args)
@@ -1102,20 +1240,53 @@ class PreparedVocabularySoftmax:
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
         self.copy_active = self.copy_tokens = self.sample_indices = self.sample_limits = None
+        self._step_gate_views = ()
         return self
+
+    def prepare_proposal_step_gates(self, token_limits, *, valid, tokens, confidence=None):
+        """Compute per-step proposal execution gates and clear inactive slots once per round."""
+        if not self.step_gated:
+            return None
+        if self.step_gate_kernel is None:
+            raise RuntimeError("vocabulary distributions require preparation")
+        if token_limits is None:
+            raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
+        if self.has_confidence and confidence is None:
+            raise ValueError("vocabulary distribution requires caller-owned confidence when prepared with confidence")
+        if self.scratch is not None:
+            self.step_gate_kernel()
+            return self.scratch["step_gates"]
+        shape, dtype = self.local_layout["step_gates"]
+        step_gates = torch.empty(shape, dtype=dtype, device=token_limits.device)
+        local = {
+            "limits": token_limits,
+            "valid": valid,
+            "tokens": tokens,
+            "confidence": confidence,
+            "step_gates": step_gates,
+        }
+        op = self.step_gate_kernel
+        args = list(op.args)
+        for index, name in op.local_slots:
+            args[index] = local[name]
+        launch_triton(op.kernel, op.compiled, tuple(args), op.grid, **op.options)
+        return step_gates
 
     def run(self, logits, candidates, *, pending=None, seeds=None, offsets=None,
             probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
-            confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None):
+            confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None,
+            step_gates=None):
         return self._run_steps(self.steps, logits, candidates, pending=pending, seeds=seeds,
             offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence, copy_active=copy_active, copy_tokens=copy_tokens,
-            sample_indices=sample_indices, sample_limits=sample_limits)
+            sample_indices=sample_indices, sample_limits=sample_limits,
+            step_gates=step_gates, start_step=0)
 
     def run_step(self, step, logits, candidates, *, pending=None, seeds=None, offsets=None,
                  probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
-                 confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None):
+                 confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None,
+                 step_gates=None):
         """Draw one prepared position after its recurrent correction becomes available."""
         if not self.sample or not 0 <= step < self.active_steps:
             raise ValueError("a proposal step must select one prepared sampling position")
@@ -1123,11 +1294,12 @@ class PreparedVocabularySoftmax:
             seeds=seeds, offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence, copy_active=copy_active, copy_tokens=copy_tokens,
-            sample_indices=sample_indices, sample_limits=sample_limits)
+            sample_indices=sample_indices, sample_limits=sample_limits,
+            step_gates=step_gates, start_step=step)
 
     def _run_steps(self, steps, logits, candidates, *, pending, seeds, offsets, probabilities, valid, tokens,
                    tile_masses=None, token_limits=None, confidence=None, copy_active=None, copy_tokens=None,
-                   sample_indices=None, sample_limits=None):
+                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0):
         if (token_limits is not None) != self.has_token_limits:
             raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
         if self.has_masses and tile_masses is None:
@@ -1138,11 +1310,18 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary distribution copy proposals must match the prepared copy contract")
         if (sample_indices is not None) != self.has_indices or (sample_limits is not None) != self.has_indices:
             raise ValueError("vocabulary distribution sample indices must match the prepared compact contract")
+        if step_gates is not None and not self.step_gated:
+            raise ValueError("proposal step gates require a step-gated proposal distribution")
+        skip = {
+            "logits", "candidates", "pending", "seeds", "offsets", "limits",
+            "tile_masses", "confidence", "copy_active", "copy_tokens",
+            "sample_indices", "sample_limits",
+        }
+        if step_gates is not None:
+            skip.add("step_gates")
         local = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                  for name, (shape, dtype) in self.local_layout.items()
-                 if name not in ("logits", "candidates", "pending", "seeds", "offsets", "limits",
-                                 "tile_masses", "confidence", "copy_active", "copy_tokens",
-                                 "sample_indices", "sample_limits")}
+                 if name not in skip}
         local.update(logits=logits, candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
                      limits=token_limits, copy_active=copy_active, copy_tokens=copy_tokens,
                      sample_indices=sample_indices, sample_limits=sample_limits)
@@ -1150,13 +1329,35 @@ class PreparedVocabularySoftmax:
                             ("tile_masses", tile_masses), ("confidence", confidence)):
             if value is not None:
                 local[name] = value
-        for score, summary, normalize in steps:
+        if self.step_gate_kernel is not None:
+            if step_gates is not None:
+                _tensor(
+                    step_gates,
+                    self.local_layout["step_gates"][0],
+                    torch.int32,
+                    logits.device,
+                    "proposal step gates",
+                )
+                local["step_gates"] = step_gates
+            else:
+                op = self.step_gate_kernel
+                args = list(op.args)
+                for index, name in op.local_slots:
+                    args[index] = local[name]
+                launch_triton(op.kernel, op.compiled, tuple(args), op.grid, **op.options)
+            gates_tensor = local["step_gates"]
+            for offset in range(len(steps)):
+                idx = start_step + offset
+                local[f"step_gate_{idx}"] = gates_tensor[idx, :1]
+        for offset, (score, summary, normalize) in enumerate(steps):
+            step_idx = start_step + offset
+            step_gate = local[f"step_gate_{step_idx}"] if self.step_gated else None
             for operation in (score, summary):
                 args = list(operation.args)
                 for index, name in operation.local_slots:
                     args[index] = local[name]
                 launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
-            local["gathered"] = self.gather(local["summary"])
+            local["gathered"] = self.gather(local["summary"], gate=step_gate)
             args = list(normalize.args)
             for index, name in normalize.local_slots:
                 args[index] = local[name]
@@ -1166,10 +1367,13 @@ class PreparedVocabularySoftmax:
     def __call__(self):
         if self.steps is None:
             raise RuntimeError("vocabulary distributions require preparation")
-        for score, summary, normalize in self.steps:
+        if self.step_gate_kernel is not None:
+            self.step_gate_kernel()
+        for step_idx, (score, summary, normalize) in enumerate(self.steps):
+            step_gate = self._step_gate_views[step_idx] if self.step_gated else None
             score()
             summary()
-            self.gather(self.scratch["summary"])
+            self.gather(self.scratch["summary"], gate=step_gate)
             normalize()
         return self.probabilities
 
@@ -1328,12 +1532,13 @@ class PreparedVocabularyBlockVerification:
             if self.precomputed_masses
             else prepare_triton(
                 _distribution_masses,
-                (self.p, self.q, s["partials"]),
+                (self.p, self.q, s["partials"], self.limits),
                 (blocks, b * w, 1),
                 LOCAL=local,
                 WIDTH=w,
                 BLOCKS=blocks,
                 BLOCK=256,
+                HAS_LIMITS=self.limits is not None,
                 num_warps=4,
             )
         )

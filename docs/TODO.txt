@@ -224,6 +224,13 @@
 [ ] Qualify Qwen3.8 Flash at TP4 end to end: export and native serving through
     flare run. See model-preparation.md.
 
+[ ] Qualify device-gated vocabulary-parallel proposal steps in native
+    DeepSeek V4.1 exports. Replay transitions from zero drafts to full
+    depth with mixed per-request limits. Compare tokens, probabilities,
+    and confidence on TP4 PCIe and RoCE, including recurrent step-by-step
+    proposal sampling. Close when matched TP4 PCIe and RoCE export and
+    serving runs pass parity and performance validation.
+
 [ ] Qualify DeepSeek V4.1 --vocabulary-parallel-sampling above one concurrent
     request at TP4. Close when complete-model serving passes at the recipe's
     default concurrency.
