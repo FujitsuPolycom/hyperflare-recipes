@@ -653,14 +653,14 @@ class PendingReduceScatter:
 
 
 class ConcurrentReduceScatter:
-    """Overlap a prepared PCIe DMA reduce-scatter with local compute on an auxiliary stream."""
+    """Overlap a prepared PCIe DMA or RoCE row-shard reduce-scatter with local compute on an auxiliary stream."""
 
     def __init__(self, reduce_scatter, *, workspace, session, parallel_plans, send_buffer=None):
         from ignition.preparation.scratch import ScratchArena
 
         plans = tuple(parallel_plans)
-        if reduce_scatter.single or not reduce_scatter.pcie:
-            raise ValueError("concurrent reduce-scatter requires a prepared PCIe DMA channel")
+        if reduce_scatter.single or (not reduce_scatter.pcie and not row_shard_surfaces(reduce_scatter.runtime)):
+            raise ValueError("concurrent reduce-scatter requires a prepared PCIe DMA or RoCE row-shard channel")
         if not isinstance(workspace, ScratchArena) or not workspace.overlap or not plans:
             raise ValueError("concurrent reduce-scatter requires an overlap arena and local plans")
         self.reduce = reduce_scatter
@@ -809,6 +809,19 @@ def _gather_shards(source: torch.Tensor, output: torch.Tensor, handle: int) -> N
 
 @_gather_shards.register_fake
 def _fake_gather_shards(source, output, handle):
+    pass
+
+
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collective.
+@torch.library.custom_op("flare::roce_gather_shards_dep", mutates_args=("output",))
+def _gather_shards_dep(source: torch.Tensor, output: torch.Tensor,
+                       dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.gather_shards(source, out=output, plan=owner.plan)
+
+
+@_gather_shards_dep.register_fake
+def _fake_gather_shards_dep(source, output, dependencies, handle):
     pass
 
 
@@ -1029,8 +1042,9 @@ class PreparedGatherShards:
                 _pcie_gather_shards(source, output, self.handle)
         else:
             if dependencies:
-                raise ValueError("RoCE shard gather does not accept graph-ordering dependencies")
-            _gather_shards(source, output, self.handle)
+                _gather_shards_dep(source, output, list(dependencies), self.handle)
+            else:
+                _gather_shards(source, output, self.handle)
         return output
 
 
@@ -1101,7 +1115,7 @@ class PreparedChunkedGatherShards:
             chunk = staging[:self.world * (end - begin)]
             part(source[begin:end], chunk, dependencies=deps)
             window[:, begin:end].copy_(chunk.view(self.world, end - begin, *window.shape[2:]))
-            if part.pcie:
+            if part.pcie or _roce(part.runtime):
                 deps = (output,)
         return output
 
