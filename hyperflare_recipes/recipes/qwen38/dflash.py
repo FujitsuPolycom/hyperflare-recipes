@@ -217,7 +217,7 @@ class SpeculativePreparation(DFlash2Preparation):
                  runtime=None, vocabulary_runtime=None, coordinator=None, verification_width=8,
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
-                 block_proposal_broadcast=False, shortlist_only=False):
+                 block_proposal_broadcast=False, shortlist_only=False, draft_min_survival: float = 0.0):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
@@ -243,7 +243,8 @@ class SpeculativePreparation(DFlash2Preparation):
             runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
             block_size=draft_config.block_size, gather_runtime=gather_runtime,
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
-            block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only)
+            block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only,
+            draft_min_survival=draft_min_survival)
 
     def buffers(self):
         return {}

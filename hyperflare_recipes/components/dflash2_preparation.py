@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
+from .causal_prefix import _min_survival_bits
 from .dflash2 import DraftScratch, PreparedContext, PreparedDraft
 from .speculation import SpeculativeRngState
 
@@ -18,6 +19,7 @@ class DFlash2Preparation:
                  verification_width=8, study_width=None, runtime=None,
                  vocabulary_runtime=None, coordinator=None, block_size=None, gather_runtime=None, examples=None,
                  result_runtime=None, shortlist_runtime=None, block_proposal_broadcast=False, shortlist_only=False,
+                 draft_min_survival: float = 0.0,
                  ):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
@@ -32,6 +34,8 @@ class DFlash2Preparation:
         self.gather_runtime = gather_runtime
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
+        _min_survival_bits(draft_min_survival)
+        self.draft_min_survival = float(draft_min_survival)
         self.markov_runtime = None
         self.owners = []
         self.forwards = SimpleNamespace(decoder=decoder,
@@ -53,7 +57,8 @@ class DFlash2Preparation:
         from .parallel_draft import PreparedParallelDraftRound
 
         operation = PreparedParallelDraftRound(self, batch, width, name,
-            target_token_capacity=target_token_capacity, forwards=self.forwards)
+            target_token_capacity=target_token_capacity, forwards=self.forwards,
+            min_survival=self.draft_min_survival)
         operation.prepare()
         self.owners.append(operation)
         return operation

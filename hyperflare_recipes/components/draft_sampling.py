@@ -104,8 +104,9 @@ def _shortlist_candidates(Scores, Ids, Candidates, id_stride, V: tl.constexpr,
 @triton.jit
 def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, Params, Slots, Seed,
                        Offset, Sampled, V: tl.constexpr, BLOCKS: tl.constexpr, POOL: tl.constexpr, K: tl.constexpr,
-                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, WRITE_SUPPORT: tl.constexpr,
-                       WRITE_DENSE: tl.constexpr = True):
+                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, Confidence,
+                       WRITE_SUPPORT: tl.constexpr, WRITE_DENSE: tl.constexpr = True,
+                       WRITE_CONFIDENCE: tl.constexpr = False):
     row = tl.program_id(0)
     index = tl.arange(0, POOL)
     pool = tl.load(Candidates + row * BLOCKS * K + index, index < BLOCKS * K, other=-9223372036854775808)
@@ -149,6 +150,22 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     mass = tl.sum(probabilities, 0)
     valid = (tl.load(Valid + row) != 0) & (mass > 0.) & (mass == mass) & (mass != float("inf"))  # noqa: PLR0124
     probabilities = probabilities / tl.where(mass > 0., mass, 1.)
+
+    if WRITE_CONFIDENCE:
+        temp = tl.load(Params + slot * 6)
+        eff_temp = tl.where(temp > 0., temp, 1.)
+        raw_scores = scores * eff_temp
+        raw_finite = finite & (raw_scores == raw_scores) & (raw_scores != float("inf")) & (raw_scores != -float("inf"))  # noqa: PLR0124
+        raw_scores = tl.where(raw_finite, raw_scores, -float("inf"))
+        raw_max = tl.max(raw_scores, 0)
+        raw_w = tl.where(raw_finite, tl.exp(raw_scores - raw_max), 0.)
+        raw_mass = tl.sum(raw_w, 0)
+        raw_p = raw_w / tl.where(raw_mass > 0., raw_mass, 1.)
+        safe_p = tl.where(raw_finite & (raw_p > 0.), raw_p, 1.)
+        neg_ent = tl.sum(tl.where(raw_finite & (raw_p > 0.), raw_p * tl.log(safe_p), 0.), 0)
+        conf = tl.minimum(tl.maximum(tl.exp(neg_ent), 0.), 1.)
+        conf_ok = valid & (raw_mass > 0.) & (conf == conf)  # noqa: PLR0124
+        tl.store(Confidence + row, tl.where(conf_ok, conf, 0.))
 
     seed = tl.load(Seed + row)
     offset = (tl.load(Offset + row) & 4294967295).to(tl.uint32)
@@ -423,6 +440,7 @@ class PreparedDraftProposal:
         self._kernels = None
         self._support = None
         self._write_dense = True
+        self._confidence = None
 
     def bind_shortlist(self, ids, candidates):
         if self._kernels is not None:
@@ -452,13 +470,25 @@ class PreparedDraftProposal:
         if self._kernels is not None:
             self._kernels = self._kernels[:-1] + (self._prepare_select(),)
 
+    def bind_confidence(self, confidence):
+        """Bind a contiguous FP32 per-row buffer for non-peeking draft confidence."""
+        rows = self.selected.shape[0]
+        if (confidence.shape != (rows,) or confidence.dtype != torch.float32
+                or confidence.device != self.selected.device or not confidence.is_contiguous()):
+            raise ValueError("draft confidence requires contiguous FP32 [rows]")
+        self._confidence = confidence
+        if self._kernels is not None:
+            self._kernels = self._kernels[:-1] + (self._prepare_select(),)
+
     def _prepare_select(self):
         from ignition.preparation.triton import prepare_triton
 
         support = (self.selected, self._block_args[1]) if self._support is None else self._support
+        conf = self._block_args[1] if self._confidence is None else self._confidence
         return prepare_triton(_select_and_sample,
-                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support), self._grids[1],
-                              WRITE_SUPPORT=self._support is not None, WRITE_DENSE=self._write_dense, num_warps=4)
+                              (self._candidate_source, *self._select_args, *self._candidate_geometry, *support, conf), self._grids[1],
+                              WRITE_SUPPORT=self._support is not None, WRITE_DENSE=self._write_dense,
+                              WRITE_CONFIDENCE=self._confidence is not None, num_warps=4)
 
     def prepare(self, *, candidates_prepared=False):
         from ignition.preparation.triton import prepare_triton
@@ -523,6 +553,12 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self._shortlist_score_kernel = None
         self._candidate_kernels = None
         self._restore_support = None
+
+    def bind_confidence(self, confidence):
+        """Bind per-row non-peeking draft confidence output before preparation."""
+        if self._prepared:
+            raise RuntimeError("draft confidence must be bound before preparation")
+        self.proposal.bind_confidence(confidence)
 
     def bind_shortlist(self, ids):
         """Bind unique IDs covering every logit other than negative infinity."""
@@ -699,6 +735,7 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         if not self._prepared:
             raise RuntimeError("draft proposal requires prepare() before functional conversion")
         has_support = self.proposal._support is not None
+        has_confidence = self.proposal._confidence is not None
         if not hasattr(self, "_runtime_shortlist"):
             self.release_scratch()
 
@@ -739,6 +776,11 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         runtime_slots(self.proposal._kernels[-1], select_slots)
         if has_support:
             runtime_slots(self.proposal._kernels[-1], {16: "support_ids", 17: "support_probabilities"})
+        if has_confidence:
+            runtime_slots(self.proposal._kernels[-1], {18: "confidence"})
+        else:
+            # Unused when WRITE_CONFIDENCE=False; bind a live FP32 tensor so Triton pointer typing matches.
+            runtime_slots(self.proposal._kernels[-1], {18: "maximum"})
         if self._restore_support is not None:
             runtime_slots(self._restore_support, {1: "support_ids", 2: "support_probabilities"})
         if self._shortlist_score_kernel is not None:
@@ -747,7 +789,9 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 keep.add("probabilities")
             self.layout = {name: spec for name, spec in self.layout.items() if name in keep}
         self._has_support = has_support
+        self._has_confidence = has_confidence
         self.proposal._support = None
+        self.proposal._confidence = None
         self.sampled = self.valid = self.candidates = None
         self.rows = self.columns = None
         self.normalization.functional()
@@ -759,13 +803,15 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
 
     def run(self, scratch, logits=None, *, source_logits=None, source_bias=None, shortlist_scores=None,
             shortlist_ids=None, candidates=None, seed=None, offset=None, sampled=None,
-            slots=None, generations=None, live_rows=None):
+            slots=None, generations=None, live_rows=None, confidence=None):
         from ignition.preparation.triton import launch_triton
 
         if not self._prepared:
             raise RuntimeError("draft proposal requires prepare() before capture")
 
         functional = getattr(self, "_functional", False)
+        if functional and getattr(self, "_has_confidence", False) and confidence is None:
+            raise ValueError("draft confidence output tensor is required when confidence is enabled")
         source_bias = self.source_bias if source_bias is None else source_bias
         slots = self.slots if slots is None else slots
         generations = self.generations if generations is None else generations
@@ -773,7 +819,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         runtime = dict(logits=logits, source_logits=source_logits, source_bias=source_bias,
                        shortlist_scores=shortlist_scores, shortlist_ids=shortlist_ids,
                        candidates=candidates, seed=seed, offset=offset, sampled=sampled,
-                       slots=slots, generations=generations, live_rows=live_rows)
+                       slots=slots, generations=generations, live_rows=live_rows,
+                       confidence=confidence)
         if functional and self._has_support:
             scratch = dict(scratch)
             ref = shortlist_scores if logits is None else logits
@@ -855,13 +902,16 @@ class PreparedDraftBlockBroadcast:
     """
 
     @staticmethod
-    def broadcast_layout(batch, depth):
-        return dict(support_ids=((depth, batch, DRAFT_CANDIDATES), torch.int64),
-                    support_probabilities=((depth, batch, DRAFT_CANDIDATES), torch.float32),
-                    sampled=((depth, batch), torch.int64), valid=((depth, batch), torch.bool))
+    def broadcast_layout(batch, depth, *, has_confidence=False):
+        layout = dict(support_ids=((depth, batch, DRAFT_CANDIDATES), torch.int64),
+                      support_probabilities=((depth, batch, DRAFT_CANDIDATES), torch.float32),
+                      sampled=((depth, batch), torch.int64), valid=((depth, batch), torch.bool))
+        if has_confidence:
+            layout["confidence"] = ((depth, batch), torch.float32)
+        return layout
 
     def __init__(self, proposals, drafts, probabilities, valid, sampled, *, runtime,
-                 session, coordinator, name):
+                 session, coordinator, name, has_confidence=False):
         from hyperflare_recipes.components.collectives import PreparedBroadcast
 
         batch, depth = drafts.shape
@@ -870,7 +920,8 @@ class PreparedDraftBlockBroadcast:
         if (probabilities.shape[:2] != (batch, depth) or valid.shape != drafts.shape
                 or sampled.shape != (batch,)):
             raise ValueError("block proposal outputs must cover every request and draft position")
-        self.layout = self.broadcast_layout(batch, depth)
+        self.has_confidence = bool(has_confidence)
+        self.layout = self.broadcast_layout(batch, depth, has_confidence=self.has_confidence)
         examples = {key: torch.empty(shape, dtype=dtype, device=drafts.device)
                     for key, (shape, dtype) in self.layout.items()}
         for index, proposal in enumerate(proposals):
@@ -883,13 +934,15 @@ class PreparedDraftBlockBroadcast:
         return {key: torch.empty(shape, dtype=dtype, device=device)
                 for key, (shape, dtype) in self.layout.items()}
 
-    def retain(self, state, position, scratch, sampled):
+    def retain(self, state, position, scratch, sampled, confidence=None):
         state["support_ids"][position].copy_(scratch["support_ids"])
         state["support_probabilities"][position].copy_(scratch["support_probabilities"])
         state["sampled"][position].copy_(sampled)
         state["valid"][position].copy_(scratch["valid"][:, 0])
+        if self.has_confidence:
+            state["confidence"][position].copy_(confidence)
 
-    def finish(self, state, drafts, probabilities, valid, sampled, active, limits):
+    def finish(self, state, drafts, probabilities, valid, sampled, active, limits, confidence=None):
         self.broadcast(tuple(state.values()))
         drafts.copy_(state["sampled"].T)
         sampled.copy_(state["sampled"][-1])
@@ -898,3 +951,5 @@ class PreparedDraftBlockBroadcast:
         probabilities.zero_()
         probabilities.scatter_(2, state["support_ids"].permute(1, 0, 2),
                                state["support_probabilities"].permute(1, 0, 2))
+        if self.has_confidence and confidence is not None:
+            confidence.copy_(state["confidence"].T)

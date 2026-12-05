@@ -10,6 +10,7 @@ import inspect
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from .causal_prefix import PreparedCausalPrefixAllocation, _min_survival_bits
 from .draft_sampling import DRAFT_CANDIDATES, PreparedDraftDistribution, PreparedDraftBlockBroadcast
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
 from .speculation import (
@@ -71,7 +72,9 @@ class PreparedParallelDraftRound:
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
-                 reported_verification_width=None):
+                 reported_verification_width=None, min_survival: float = 0.0):
+        _min_survival_bits(min_survival)
+        self.min_survival = float(min_survival)
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         self.name = name
@@ -211,8 +214,13 @@ class PreparedParallelDraftRound:
                                   if self.vocabulary_parallel else None)
         self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
                                         and getattr(o.weights.draft, "confidence_head", None) is None)
+        self.survival_confidence = (not self.vocabulary_parallel and self.draft is not None
+                                    and not self.proposal_only and w > 1 and self.min_survival > 0.0)
         self.draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
-                                 if self.distribution_confidence else None)
+                                 if (self.distribution_confidence or self.survival_confidence) else None)
+        self.step_confidence = (torch.zeros(b, dtype=torch.float32, device=device)
+                                if self.survival_confidence else None)
+        self.survival_allocator = None
         self.valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         self.seed, self.offset, self.base_offset, self.sampled = (
             torch.zeros_like(self.before) for _ in range(4)
@@ -226,6 +234,8 @@ class PreparedParallelDraftRound:
             return
         o, b, w = self.owner, self.batch, self.width
         if self.vocabulary_parallel:
+            if getattr(self, "min_survival", 0.0) > 0.0 and not self.proposal_only and w > 1:
+                raise ValueError("min_survival on PreparedParallelDraftRound requires non-vocabulary-parallel proposals")
             self._prepare_vocabulary_parallel()
             return
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
@@ -279,6 +289,7 @@ class PreparedParallelDraftRound:
                     shortlist_scores_example = torch.empty(
                         (b, self.shortlisted_selector.top_k),
                         dtype=torch.float32, device=device)
+        survival_confidence = getattr(self, "survival_confidence", False)
         for index, proposal in enumerate(proposals):
             bias = (None if self.markov is None else torch.empty((b, o.requests.vocab_size),
                 dtype=torch.float32, device=self.owner.requests.histogram.device))
@@ -295,7 +306,11 @@ class PreparedParallelDraftRound:
                     block = self.draft_inputs.shape[1]
                     proposal.bind_logits(draft_logits_example.view(b, block, -1)[:, index + o.logit_offset],
                         bias)
+            if survival_confidence:
+                proposal.bind_confidence(self.step_confidence)
             proposal.prepare()
+        if survival_confidence and not proposals:
+            raise ValueError("min_survival on PreparedParallelDraftRound requires per-position draft proposals")
         if fuse_markov:
             from .markov_sampling import PreparedMarkovProposals, PreparedDraftTokenBroadcast
 
@@ -325,8 +340,10 @@ class PreparedParallelDraftRound:
             self.proposal_block = PreparedDraftBlockBroadcast(
                 proposals, self.drafts, self.probabilities, self.valid, self.sampled,
                 runtime=runtime, session=o.session, coordinator=o.collectives["coordinator"],
-                name=self.name + ".proposal_block")
+                name=self.name + ".proposal_block", has_confidence=survival_confidence)
             broadcast_proposals = ()
+        if survival_confidence and o.weights.shard.world_size > 1 and self.proposal_block is None:
+            raise ValueError("tensor-parallel min_survival requires block_proposal_broadcast to synchronize confidence")
         if self.proposal_only:
             prepare_sampling_broadcasts(broadcast_proposals, None, collectives=o.collectives, session=o.session,
                                         name=self.name,
@@ -372,6 +389,20 @@ class PreparedParallelDraftRound:
         if commit.logprobs is not None:
             commit.logprobs.release_logits()
         self.decoder.release_outputs()
+        if survival_confidence:
+            device = o.requests.histogram.device
+            self.survival_allocator = PreparedCausalPrefixAllocation(
+                self.draft_confidence,
+                torch.zeros(b, dtype=torch.int64, device=device),
+                self.active,
+                self.active,
+                torch.ones(b, dtype=torch.int32, device=device),
+                torch.zeros(b, dtype=torch.int32, device=device),
+                torch.zeros(b, dtype=torch.bool, device=device),
+                token_capacity=self.target_token_capacity,
+                request_capacity=o.requests.capacity,
+                min_survival=self.min_survival,
+            ).functional()
         self.operations = target, proposals, verify, commit
         self._release_examples()
 
@@ -392,7 +423,7 @@ class PreparedParallelDraftRound:
         self.rows = self.draft_positions = None
         for name in ("draft_inputs", "markov_token", "before", "active", "candidates", "drafts",
                      "valid", "seed", "offset", "base_offset", "sampled", "logits", "probabilities",
-                     "draft_tile_masses", "draft_confidence"):
+                     "draft_tile_masses", "draft_confidence", "step_confidence"):
             setattr(self, name, None)
 
     def _prepare_vocabulary_parallel(self):
@@ -485,9 +516,23 @@ class PreparedParallelDraftRound:
         self._release_examples()
 
     def _round(self):
-        probabilities = torch.empty(self.probability_shape, dtype=torch.float32,
-                                    device=self.owner.requests.histogram.device)
+        device = self.owner.requests.histogram.device
+        probabilities = torch.empty(self.probability_shape, dtype=torch.float32, device=device)
         proposal = self.propose(probabilities=probabilities)
+        survival_allocator = getattr(self, "survival_allocator", None)
+        if survival_allocator is not None:
+            o, b, w = self.owner, self.batch, self.width
+            slots = o.inputs.row_slot_ids[:b].long()
+            host_limits = torch.where(proposal.active, o.inputs.query_lengths[:b].clamp(1, w), 1)
+            effective_limits = torch.zeros(b, dtype=torch.int32, device=device)
+            admitted = survival_allocator(
+                proposal.confidence, slots, proposal.active, proposal.active, host_limits, effective_limits,
+            )
+            result = self.verify(
+                proposal_valid=admitted, probabilities=probabilities, proposal=proposal,
+                token_limits=effective_limits,
+            )
+            return proposal, result
         result = self.verify(probabilities=probabilities, proposal=proposal)
         return proposal, result
 
@@ -604,7 +649,10 @@ class PreparedParallelDraftRound:
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
                              if self.vocabulary_parallel else None)
         draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
-                            if getattr(self, "distribution_confidence", False) else None)
+                            if (getattr(self, "distribution_confidence", False)
+                                or getattr(self, "survival_confidence", False)) else None)
+        step_confidence = (torch.zeros(b, dtype=torch.float32, device=device)
+                           if getattr(self, "survival_confidence", False) else None)
         if self.draft is not None:
             block = o.block_size
             if fused_draft_inputs is not None:
@@ -730,18 +778,26 @@ class PreparedParallelDraftRound:
                     source_logits=source_logits if sampler.has_source_logits else None,
                     shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, position],
                     candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
+                    **({"confidence": step_confidence} if step_confidence is not None else {}),
                     **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
                     **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
                 drafts[:, i].copy_(sampled)
                 if block_state is None:
                     probabilities[:, i].copy_(proposal_probabilities[:, 0])
                     valid[:, i].copy_(scratch["valid"][:, 0] & active & (i < limits - 1))
+                    if step_confidence is not None:
+                        draft_confidence[:, i].copy_(step_confidence)
+                elif step_confidence is not None:
+                    self.proposal_block.retain(block_state, i, scratch, sampled, confidence=step_confidence)
                 else:
                     self.proposal_block.retain(block_state, i, scratch, sampled)
                 markov_token = sampled.clone()
             if self.proposal_block is not None:
                 if self.full_proposal is not None:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
+                elif draft_confidence is not None:
+                    self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits,
+                                               confidence=draft_confidence)
                 else:
                     self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
         if advance_rng and self.draft is not None and seams is not None and b <= 64 and o.requests.capacity <= 64:

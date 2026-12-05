@@ -134,6 +134,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.shard_hyperconnections
 
     @property
+    def draft_min_survival(self) -> float:
+        return float(self.parameters.draft_min_survival)
+
+    @property
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
@@ -474,7 +478,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             if max_width > 1:
                 result_layouts += (
                     PreparedDraftDistribution.broadcast_layout(slots_capacity),
-                    PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
+                    PreparedDraftBlockBroadcast.broadcast_layout(
+                        slots_capacity, max_width - 1, has_confidence=config.draft_min_survival > 0.0,
+                    ),
                 )
     if coordinator is not None and coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
@@ -598,7 +604,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                          draft_embedding=draft_embedding, gather_runtime=hidden_gather_collective,
                                          result_runtime=result_collective, shortlist_runtime=shortlist_gather_collective,
                                          qsa_gather_runtime=qsa_decode_gather_collective,
-                                         block_proposal_broadcast=True, shortlist_only=True)
+                                         block_proposal_broadcast=True, shortlist_only=True,
+                                         draft_min_survival=config.draft_min_survival)
                 else:
                     from .speculative_model import SpeculativePreparation
                     draft_options = dict(mtp_weights=mtp_weights, result_runtime=result_collective,
@@ -883,7 +890,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_shapes=config.speculative_shapes,
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
-                speculative_fixed_width=config.speculative_fixed_width)
+                speculative_fixed_width=config.speculative_fixed_width,
+                draft_min_survival=config.draft_min_survival)
         tokenizer_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
         tokenizer_sha256 = (
             FRONTEND_SHA256["tokenizer.json"] if g.strict_frontend_hashes

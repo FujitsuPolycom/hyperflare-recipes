@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 import json
+import math
 from pathlib import Path
 from types import MappingProxyType
 
@@ -107,9 +108,36 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    draft_min_survival: float = param(
+        0.0,
+        flag="--draft-min-survival",
+        group="advanced options",
+        metavar="P",
+        value_type=float,
+        min_value=0.0,
+        max_value=1.0,
+        scope=ParameterScope.COMBINE,
+        manifest_key="speculation.draft_min_survival",
+        requires_speculation=True,
+        default_label="0.0 (disabled)",
+        help="minimum cumulative non-peeking draft survival required to admit a DFlash2 draft position for verification",
+        status_label=lambda v: f"draft min survival {v:g}" if v > 0.0 else None,
+        in_dict=False,
+    )
+
+    def __post_init__(self):
+        if (isinstance(self.draft_min_survival, bool)
+                or not isinstance(self.draft_min_survival, (int, float))
+                or not math.isfinite(self.draft_min_survival)
+                or not 0.0 <= float(self.draft_min_survival) <= 1.0):
+            raise ValueError("draft_min_survival must be a finite float in [0.0, 1.0]")
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_min_survival > 0.0 and (
+            self.speculation is None or self.speculation.method != "dflash2" or self.speculation.draft_tokens < 1
+        ):
+            raise UsageError("--draft-min-survival requires --speculative-method dflash2 with positive draft depth")
         geometry = _geometry_for_context(context)
         if (context.checkpoint is not None and context.checkpoint.context is not None
                 and context.checkpoint.context > geometry.max_position_embeddings
@@ -134,11 +162,22 @@ class Qwen38Parameters(RecipeParameters):
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
 
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, object]]:
+        entries = super().manifest_parameters(context)
+        if self.speculation is None or self.draft_min_survival == 0.0:
+            entries = [item for item in entries if item[0] != "speculation.draft_min_survival"]
+        return entries
+
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
         checkpoint = None if context is None else context.checkpoint
         if isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.rope_parameters is not None:
             result["rope_parameters"] = dict(checkpoint.rope_parameters)
+        if self.speculation is not None and isinstance(result.get("speculation"), dict):
+            result["speculation"] = {
+                **result["speculation"],
+                "draft_min_survival": float(self.draft_min_survival),
+            }
         return result
 
 
