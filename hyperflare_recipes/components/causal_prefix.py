@@ -5,20 +5,36 @@
 
 Each submitted row starts with its pending token. Further tokens are admitted
 one at a time by descending cumulative survival, then shorter prefix, then
-original request slot. Confidence is FP32; sequential products and ordering use
-FP64, including the distinction between positive and negative zero.
+original request slot. An optional positive ``min_survival`` threshold stops
+admitting further draft positions once a row's next cumulative survival drops
+below that cutoff, while preserving each submitted row's pending token.
+Confidence is FP32; sequential products and ordering use FP64, including the
+distinction between positive and negative zero.
 """
+
+import math
+import struct
 
 import torch
 import triton
 import triton.language as tl
 
 
+def _min_survival_bits(min_survival: float) -> int:
+    if isinstance(min_survival, bool) or not isinstance(min_survival, (int, float)):
+        raise ValueError("min_survival must be a finite float in [0.0, 1.0]")
+    value = float(min_survival)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("min_survival must be a finite float in [0.0, 1.0]")
+    return 0 if value == 0.0 else struct.unpack("<q", struct.pack("<d", value))[0]
+
+
 @triton.jit
 def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
               ROW_STRIDE: tl.constexpr, COLUMN_STRIDE: tl.constexpr,
               B: tl.constexpr, D: tl.constexpr, P: tl.constexpr,
-              CAPACITY: tl.constexpr, BLOCK: tl.constexpr):
+              CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
+              MIN_SURVIVAL_BITS: tl.constexpr = 0):
     row = tl.arange(0, BLOCK)
     inside = row < B
     submitted = tl.load(Submitted + row, inside, other=False) != 0
@@ -46,6 +62,8 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
         probability = survival * confidence
         bits = probability.to(tl.int64, bitcast=True)
         ordered = tl.where(bits < 0, bits ^ 0x7fffffffffffffff, bits)
+        if MIN_SURVIVAL_BITS > 0:
+            eligible = eligible & (ordered >= MIN_SURVIVAL_BITS)
         maximum = tl.max(tl.where(eligible, ordered, -9223372036854775808), 0)
         tied = eligible & (ordered == maximum)
         shortest = tl.min(tl.where(tied, length, 2147483647), 0)
@@ -74,7 +92,8 @@ class PreparedCausalPrefixAllocation:
     """
 
     def __init__(self, confidence, slots, submitted, source_valid, prefix_limits,
-                 output_lengths, valid_output, *, token_capacity, request_capacity):
+                 output_lengths, valid_output, *, token_capacity, request_capacity,
+                 min_survival: float = 0.0):
         if confidence.device.type != "cuda":
             raise ValueError("prefix allocation requires CUDA tensors")
         if confidence.ndim != 2 or confidence.dtype != torch.float32:
@@ -92,9 +111,10 @@ class PreparedCausalPrefixAllocation:
             if (tensor.shape != (batch,) or tensor.dtype != dtype
                     or tensor.device != confidence.device or not tensor.is_contiguous()):
                 raise ValueError("prefix allocation vectors require matching contiguous shapes, dtypes, and devices")
+        min_survival_bits = _min_survival_bits(min_survival)
         self.args = (confidence, slots, submitted, source_valid, prefix_limits, output_lengths, valid_output,
                      confidence.stride(0), confidence.stride(1), batch, depth, token_capacity,
-                     request_capacity, triton.next_power_of_2(batch))
+                     request_capacity, triton.next_power_of_2(batch), min_survival_bits)
 
     def functional(self):
         self.geometry = self.args[7:]

@@ -61,3 +61,19 @@ def test_distribution_confidence_skips_redundant_broadcast():
         )
     assert round_with_head.confidence_head is not None
     assert round_with_head.broadcast is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packed_speculation_forwards_min_survival_bits():
+    from hyperflare_recipes.components.causal_prefix import _min_survival_bits
+
+    source, target = operands(distribution_confidence=True, confidence_head=None, device="cuda")
+    limits = torch.zeros(4, dtype=torch.int32, device="cuda")
+    round_op = PreparedPackedSpeculativeRound(
+        source, target, limits, torch.zeros((2, 4, 2), device="cuda"), name="round_survival", min_survival=0.15,
+    )
+    assert round_op.allocator.geometry[-1] == _min_survival_bits(0.15)
+    with pytest.raises(ValueError, match="min_survival"):
+        PreparedPackedSpeculativeRound(
+            source, target, limits, torch.zeros((2, 4, 2), device="cuda"), name="round_bad", min_survival=1.5,
+        )

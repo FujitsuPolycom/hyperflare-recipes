@@ -108,3 +108,103 @@ def test_compiler_access_analysis_preserves_read_only_prefix_inputs():
     arguments.update(num_warps=4, enable_fp_fusion=False)
     accesses = identify_accessed_tensors(_allocate, arguments, {})
     assert {dependency.name for dependency in accesses.read_writes.writes} == {"Lengths", "Valid"}
+
+
+@pytest.mark.parametrize("min_survival", [0.0, 0.05, 0.15, 0.35, 0.99, 1.0])
+@torch.no_grad()
+def test_cuda_min_survival_graph_replay_matches_oracle(min_survival):
+    batch, depth, budget = 8, 7, 36
+    confidence = torch.empty((batch, depth), dtype=torch.float32, device="cuda")
+    slots = torch.empty(batch, dtype=torch.int64, device="cuda")
+    submitted = torch.empty(batch, dtype=torch.bool, device="cuda")
+    source_valid = torch.empty(batch, dtype=torch.bool, device="cuda")
+    limits = torch.empty(batch, dtype=torch.int32, device="cuda")
+    lengths = torch.empty(batch, dtype=torch.int32, device="cuda")
+    valid = torch.empty(batch, dtype=torch.bool, device="cuda")
+    operation = PreparedCausalPrefixAllocation(
+        confidence, slots, submitted, source_valid, limits, lengths, valid,
+        token_capacity=budget, request_capacity=64, min_survival=min_survival,
+    ).functional()
+    confidence.fill_(0.5)
+    slots.copy_(torch.arange(batch, device="cuda"))
+    submitted.fill_(True)
+    source_valid.fill_(True)
+    limits.fill_(depth + 1)
+    valid.copy_(operation(confidence, slots, submitted, source_valid, limits, lengths))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        valid.copy_(operation(confidence, slots, submitted, source_valid, limits, lengths))
+    rng = random.Random(347 + int(min_survival * 1000))
+    for _ in range(25):
+        probs = [[rng.choice([0.0, -0.0, 0.1, 0.3, 0.6, 0.9, 1.0, rng.random()]) for _ in range(depth)] for _ in range(batch)]
+        identities = rng.sample(range(64), batch)
+        active = [rng.choice([False, True]) for _ in range(batch)]
+        if not any(active):
+            active[0] = True
+        checked = [True] * batch
+        caps = [rng.randint(1, depth + 1) for _ in range(batch)]
+        confidence.copy_(torch.tensor(probs, dtype=torch.float32, device="cuda"))
+        slots.copy_(torch.tensor(identities, dtype=torch.int64, device="cuda"))
+        submitted.copy_(torch.tensor(active, dtype=torch.bool, device="cuda"))
+        source_valid.copy_(torch.tensor(checked, dtype=torch.bool, device="cuda"))
+        limits.copy_(torch.tensor(caps, dtype=torch.int32, device="cuda"))
+        lengths.fill_(-1)
+        valid.fill_(False)
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        expected = allocate(confidence.cpu().tolist(), identities, active, checked, caps, budget, 64,
+                            min_survival=min_survival)
+        assert (lengths.tolist(), valid.tolist()) == expected
+        for r, is_act in enumerate(active):
+            if is_act:
+                assert 1 <= lengths[r].item() <= caps[r]
+            else:
+                assert lengths[r].item() == 0
+    graph.reset()
+
+
+@torch.no_grad()
+def test_cuda_signed_zero_exact_at_zero_and_pruned_above_zero():
+    confidence = torch.tensor([[-0.0, 1.0], [0.0, 1.0]], dtype=torch.float32, device="cuda")
+    slots = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    submitted = torch.ones(2, dtype=torch.bool, device="cuda")
+    limits = torch.full((2,), 3, dtype=torch.int32, device="cuda")
+    lengths = torch.empty_like(limits)
+    valid = torch.empty_like(submitted)
+
+    op0 = PreparedCausalPrefixAllocation(
+        confidence, slots, submitted, submitted, limits, lengths, valid,
+        token_capacity=3, request_capacity=2, min_survival=0.0,
+    ).functional()
+    valid.copy_(op0(confidence, slots, submitted, submitted, limits, lengths))
+    assert (lengths.tolist(), valid.tolist()) == ([1, 2], [True, True])
+
+    op_pos = PreparedCausalPrefixAllocation(
+        confidence, slots, submitted, submitted, limits, lengths, valid,
+        token_capacity=3, request_capacity=2, min_survival=1e-300,
+    ).functional()
+    valid.copy_(op_pos(confidence, slots, submitted, submitted, limits, lengths))
+    assert (lengths.tolist(), valid.tolist()) == ([1, 1], [True, True])
+
+
+def test_compiler_access_analysis_with_min_survival_preserves_write_set():
+    from torch._higher_order_ops.triton_kernel_wrap import identify_accessed_tensors
+    from hyperflare_recipes.components.causal_prefix import _allocate
+
+    confidence = torch.full((4, 2), .75, device="cuda")
+    slots = torch.arange(4, device="cuda", dtype=torch.int64)
+    submitted = torch.ones(4, device="cuda", dtype=torch.bool)
+    source_valid = torch.ones_like(submitted)
+    limits = torch.full((4,), 3, device="cuda", dtype=torch.int32)
+    lengths = torch.empty_like(limits)
+    valid = torch.empty_like(submitted)
+    operation = PreparedCausalPrefixAllocation(
+        confidence, slots, submitted, source_valid, limits, lengths, valid,
+        token_capacity=6, request_capacity=4, min_survival=0.15,
+    )
+    arguments = dict(zip(_allocate.arg_names, operation.args, strict=True))
+    arguments.update(num_warps=4, enable_fp_fusion=False)
+    accesses = identify_accessed_tensors(_allocate, arguments, {})
+    assert {dependency.name for dependency in accesses.read_writes.writes} == {"Lengths", "Valid"}

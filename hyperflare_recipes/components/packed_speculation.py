@@ -21,7 +21,7 @@ from .split_draft import PreparedDraftConfidence
 class PreparedPackedSpeculativeRound:
     """Compose proposal and target tensors within one captured round."""
 
-    def __init__(self, source, target, prefix_limits, confidence_output, *, name):
+    def __init__(self, source, target, prefix_limits, confidence_output, *, name, min_survival: float = 0.0):
         s, t = source, target
         if (s.batch != t.batch or s.owner.inputs is not t.owner.inputs
                 or s.owner.requests is not t.owner.requests or not 1 < s.width <= t.width):
@@ -61,7 +61,7 @@ class PreparedPackedSpeculativeRound:
         submitted, source_valid, admitted = (torch.empty((b,), dtype=torch.bool, device=device) for _ in range(3))
         self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, source_valid,
             prefix_limits[:b], query_lengths, admitted, token_capacity=t.target_token_capacity,
-            request_capacity=o.requests.capacity).functional()
+            request_capacity=o.requests.capacity, min_survival=min_survival).functional()
         if self.confidence_head is not None:
             runtime = getattr(o, "result_runtime", None)
             if runtime is None:

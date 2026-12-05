@@ -34,7 +34,7 @@ class ReferenceSpeculation:
     def __init__(self, model, batch, history, completion, frame, sequence, *,
                  rng, proposal_generation, proposal_offset, session,
                  prefix_limits=None, confidence_output=None, target_token_capacity=None,
-                 transaction=None, workspace=None):
+                 transaction=None, workspace=None, min_survival: float = 0.0):
         from hyperflare_recipes.components.markov_sampling import PreparedMarkovProposals
         from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -86,7 +86,8 @@ class ReferenceSpeculation:
             submitted, valid, admitted = (torch.empty(rows, dtype=torch.bool, device=device) for _ in range(3))
             self.allocator = PreparedCausalPrefixAllocation(confidence, slots, submitted, valid,
                 prefix_limits[:rows], b.query_lengths[:rows], admitted,
-                token_capacity=self.target_tokens, request_capacity=state.capacity).functional()
+                token_capacity=self.target_tokens, request_capacity=state.capacity,
+                min_survival=min_survival).functional()
         args = state, b.row_slot_ids[:rows], b.row_generations[:rows], b.live_rows
         target_head_rows = self.target_tokens if self.target_tokens < rows * width else rows * width
         self.target_head_proj, target_logit_dtype = prepare_target_head_projection(

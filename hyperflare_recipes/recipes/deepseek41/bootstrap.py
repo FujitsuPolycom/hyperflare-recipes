@@ -175,6 +175,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.vocabulary_parallel_sampling
 
     @property
+    def draft_min_survival(self) -> float:
+        return float(self.parameters.draft_min_survival)
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -452,7 +456,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         target.prepare()
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits, confidence.device_view,
-            name=name)
+            name=name, min_survival=getattr(config, "draft_min_survival", 0.0))
         add(name, forward, "speculative", batch, logical_width, packed_inputs,
             enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     return confidence
@@ -959,7 +963,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
                     session=session, prefix_limits=prefix_limits, confidence_output=confidence.device_view,
-                    target_token_capacity=packed_tokens, transaction=shared_transaction, workspace=arena)
+                    target_token_capacity=packed_tokens, transaction=shared_transaction, workspace=arena,
+                    min_survival=config.draft_min_survival)
                 add(name, forward, "speculative", batch, logical_width, packed_inputs,
                     enabled=True, packed_tokens=packed_tokens, draft_tokens=depth)
 
@@ -1203,7 +1208,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             packed_speculative_shapes=config.packed_speculative_shapes,
             packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
-            packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
+            packed_speculative_graphs=len(config.packed_speculative_depth_shapes),
+            draft_min_survival=config.draft_min_survival)
     disposable = [delivery.buffers()]
     if vision_state is not None:
         disposable.append(vision_state.arena)
@@ -1696,7 +1702,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         memory.update(speculative_shapes=config.speculative_shapes,
             packed_speculative_shapes=config.packed_speculative_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
-            packed_speculative_graphs=len(config.packed_speculative_shapes))
+            packed_speculative_graphs=len(config.packed_speculative_shapes),
+            draft_min_survival=config.draft_min_survival)
     disposable = [tables.buffers()]
     if vision_state is not None:
         disposable.append(vision_state.arena)

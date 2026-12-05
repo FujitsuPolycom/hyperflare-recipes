@@ -16,7 +16,7 @@ def total_order(value):
     return (~bits & ((1 << 64) - 1)) if bits >> 63 else bits ^ (1 << 63)
 
 
-def allocate(confidence, slots, submitted, source_valid, limits, budget, capacity):
+def allocate(confidence, slots, submitted, source_valid, limits, budget, capacity, *, min_survival=0.0):
     batch = len(slots)
     active = [row for row in range(batch) if submitted[row]]
     depth = len(confidence[0])
@@ -28,9 +28,14 @@ def allocate(confidence, slots, submitted, source_valid, limits, budget, capacit
         return [0] * batch, [False] * batch
     lengths = [int(value) for value in submitted]
     survival = [1.] * batch
+    min_order = total_order(float(min_survival)) if min_survival > 0.0 else None
     for _ in range(budget - len(active)):
-        choices = [(survival[row] * float32(confidence[row][lengths[row] - 1]), row)
-                   for row in active if lengths[row] < limits[row]]
+        choices = []
+        for row in active:
+            if lengths[row] < limits[row]:
+                prob = survival[row] * float32(confidence[row][lengths[row] - 1])
+                if min_order is None or total_order(prob) >= min_order:
+                    choices.append((prob, row))
         if not choices:
             break
         probability, winner = max(choices, key=lambda item: (total_order(item[0]),
