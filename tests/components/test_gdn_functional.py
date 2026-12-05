@@ -248,3 +248,196 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         output = norm(hidden, gate, live=torch.tensor([count], dtype=torch.int32))
         assert torch.equal(output[:count], hidden[:count])
         assert not output[count:].any()
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+@pytest.mark.parametrize("capacity,tokens", [(1, 1), (4, 4), (8, 3)])
+def test_unfused_qkvz_scratch_repartitions_contiguous_views_without_extra_storage(world_size, capacity, tokens):
+    base = gated_delta.GDNScratch.allocate(capacity, torch.device("cpu"), world_size=world_size)
+    scratch = base.rows(tokens)
+    qkv_width, z_width = 10240 // world_size, 6144 // world_size
+    assert scratch.projected_qkv.stride() == (qkv_width + z_width, 1)
+    assert scratch.z.stride() == (qkv_width + z_width, 1)
+
+    resliced = gated_delta._unfused_qkvz_scratch(scratch)
+
+    assert resliced.projected_qkv.shape == (tokens, qkv_width)
+    assert resliced.projected_qkv.stride() == (qkv_width, 1)
+    assert resliced.projected_qkv.is_contiguous()
+    assert resliced.z.shape == (tokens, z_width)
+    assert resliced.z.stride() == (z_width, 1)
+    assert resliced.z.is_contiguous()
+    assert resliced.z.view(tokens, 48 // world_size, 128).stride() == (z_width, 128, 1)
+
+    backing_ptr = scratch.projected_qkvz.untyped_storage().data_ptr()
+    assert resliced.projected_qkv.untyped_storage().data_ptr() == backing_ptr
+    assert resliced.z.untyped_storage().data_ptr() == backing_ptr
+
+    qkvz_start = scratch.projected_qkvz.data_ptr()
+    qkvz_end = qkvz_start + scratch.projected_qkvz.numel() * scratch.projected_qkvz.element_size()
+    qkv_start = resliced.projected_qkv.data_ptr()
+    qkv_end = qkv_start + resliced.projected_qkv.numel() * resliced.projected_qkv.element_size()
+    z_start = resliced.z.data_ptr()
+    z_end = z_start + resliced.z.numel() * resliced.z.element_size()
+    assert qkv_start == qkvz_start
+    assert qkv_end == z_start
+    assert z_end == qkvz_end
+
+    resliced.projected_qkv.fill_(1.5)
+    resliced.z.fill_(-2.25)
+    assert torch.all(resliced.projected_qkv == 1.5)
+    assert torch.all(resliced.z == -2.25)
+    assert torch.all(scratch.projected_ba == 0)
+    assert scratch.projected_qkv.stride() == (qkv_width + z_width, 1)
+
+
+def test_unfused_qkvz_scratch_rejects_noncontiguous_packed_ba_and_keeps_single_token_disjoint():
+    packed_multi = gated_delta.GDNScratch.allocate(4, torch.device("cpu"), pack_ba=True)
+    with pytest.raises(ValueError, match="contiguous projected_qkvz"):
+        gated_delta._unfused_qkvz_scratch(packed_multi)
+
+    packed_one = gated_delta.GDNScratch.allocate(1, torch.device("cpu"), pack_ba=True)
+    resliced = gated_delta._unfused_qkvz_scratch(packed_one)
+    resliced.projected_qkv.fill_(3.0)
+    resliced.z.fill_(-4.0)
+    assert torch.all(resliced.projected_qkv == 3.0)
+    assert torch.all(resliced.z == -4.0)
+    assert torch.all(packed_one.projected_ba == 0)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_prepared_gdn_unfused_qkv_z_passes_contiguous_strides_to_projections_and_sequence_ops(
+    monkeypatch, mode, world_size
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import sm103
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+
+    tokens, hidden = 4, 2560
+    qkv_width, z_width, ba_width = 10240 // world_size, 6144 // world_size, 96 // world_size
+    qkvz_width = qkv_width + z_width
+
+    recorded_projections = {}
+    recorded_conv = {}
+    recorded_decode = {}
+    recorded_norm = {}
+
+    class RecordingProjection:
+        def __init__(self, inputs, weight, output, **kwargs):
+            recorded_projections[kwargs["name"].rsplit(".", 1)[-1]] = output
+            self.output = output
+
+    class RecordingNorm:
+        def __init__(self, hidden_tensor, gate_tensor, *args, **kwargs):
+            recorded_norm["gate"] = gate_tensor
+
+    monkeypatch.setattr(sm103, "is_sm103", lambda device: False)
+    monkeypatch.setattr(gated_delta, "UnquantizedProjection", RecordingProjection)
+    monkeypatch.setattr(gated_delta, "PreparedGatedRMSNorm", RecordingNorm)
+    monkeypatch.setattr(gated_delta, "prepare_sequence_binding", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        gated_delta.short_conv,
+        "invocation_from_tensors",
+        lambda **kwargs: recorded_conv.update(kwargs) or kwargs,
+    )
+    monkeypatch.setattr(gated_delta.short_conv, "plan", lambda caps, invocation: SimpleNamespace(invocation=invocation))
+    monkeypatch.setattr(
+        gated_delta.gdn_decode,
+        "invocation_from_tensors",
+        lambda caps, **kwargs: recorded_decode.update(kwargs) or kwargs,
+    )
+    monkeypatch.setattr(gated_delta.gdn_decode, "plan", lambda caps, invocation: SimpleNamespace(invocation=invocation))
+    monkeypatch.setattr(gated_delta.gdn_prefill, "invocation_from_tensors", lambda **kwargs: kwargs)
+    monkeypatch.setattr(gated_delta.gdn_prefill, "plan", lambda caps, invocation: SimpleNamespace(invocation=invocation))
+
+    zero_count = SimpleNamespace(item=lambda: 0)
+    with FakeTensorMode():
+        device = torch.device("cuda", 0)
+        module = SimpleNamespace(
+            hidden_size=hidden,
+            num_k_heads=16 // world_size,
+            num_v_heads=48 // world_size,
+            head_k_dim=128,
+            head_v_dim=128,
+            conv_dim=qkv_width,
+            conv_kernel_size=4,
+            activation="silu",
+            conv1d=SimpleNamespace(weight=torch.empty((qkv_width, 1, 4), dtype=torch.bfloat16, device=device), bias=None),
+            A_log=torch.empty(48 // world_size, dtype=torch.float32, device=device),
+            dt_bias=torch.empty(48 // world_size, dtype=torch.bfloat16, device=device),
+            norm=SimpleNamespace(
+                weight=torch.empty(128, dtype=torch.bfloat16, device=device),
+                activation="silu",
+                variance_epsilon=1e-6,
+            ),
+        )
+        source = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+        scratch = gated_delta.GDNScratch.allocate(tokens, device, world_size=world_size, hidden_size=hidden)
+        state = gated_delta.GDNState.allocate(3, device, world_size=world_size)
+        metadata = DeltaMetadata.allocate(tokens, device)
+        metadata = SimpleNamespace(
+            **{f.name: getattr(metadata, f.name) for f in gated_delta.fields(metadata)},
+        )
+        metadata.num_tokens = zero_count
+        metadata.num_seqs = zero_count
+
+        unfused = {
+            "in_proj_qkv": torch.empty((qkv_width, hidden), dtype=torch.bfloat16, device=device),
+            "in_proj_z": torch.empty((z_width, hidden), dtype=torch.bfloat16, device=device),
+            "in_proj_ba": torch.empty((ba_width, hidden), dtype=torch.bfloat16, device=device),
+            "out_proj": torch.empty((hidden, z_width), dtype=torch.bfloat16, device=device),
+        }
+        prepared = gated_delta.PreparedGDN(
+            module, unfused, source, scratch, state, metadata, mode=mode, session=None, name="gdn",
+        )
+
+        assert recorded_projections["in_proj_qkv"].stride() == (qkv_width, 1)
+        assert recorded_projections["in_proj_z"].stride() == (z_width, 1)
+        assert recorded_conv["x"].stride() == (qkv_width, 1)
+        assert recorded_conv["x"].storage_offset() == 0
+        assert prepared.scratch.z.storage_offset() == tokens * qkv_width
+        if mode == "decode":
+            assert recorded_decode["z"].stride() == (z_width, 128, 1)
+        else:
+            assert recorded_norm["gate"].stride() == (z_width, 128, 1)
+        assert scratch.projected_qkv.stride() == (qkvz_width, 1)
+
+        # Fused projections keep column-sliced views of projected_qkvz.
+        recorded_projections.clear()
+        recorded_conv.clear()
+        fused = {
+            "in_proj_qkvz": torch.empty((qkvz_width, hidden), dtype=torch.bfloat16, device=device),
+            "in_proj_ba": unfused["in_proj_ba"],
+            "out_proj": unfused["out_proj"],
+        }
+        prepared_fused = gated_delta.PreparedGDN(
+            module, fused, source, scratch, state, metadata, mode=mode, session=None, name="gdn_fused",
+        )
+        assert prepared_fused.scratch.projected_qkv.stride() == (qkvz_width, 1)
+        assert recorded_conv["x"].stride() == (qkvz_width, 1)
+
+        # Partitioned execution preserves row-interleaved projected_qkvz for part.gather and split.
+        recorded_projections.clear()
+        recorded_conv.clear()
+        part_scratch = gated_delta.GDNScratch.allocate(tokens, device, world_size=world_size, hidden_size=hidden)
+        partitions = SimpleNamespace(
+            parts=(SimpleNamespace(mode=mode, scratch=part_scratch, metadata=metadata),)
+        )
+        prepared_part = gated_delta.PreparedGDN(
+            module, unfused, source, scratch, state, metadata,
+            mode=mode, session=None, name="gdn_part", partitions=partitions,
+        )
+        assert prepared_part.scratch.projected_qkv.stride() == (qkvz_width, 1)
+        assert recorded_projections["in_proj_qkv"].stride() == (qkvz_width, 1)
+        assert recorded_conv["x"].stride() == (qkvz_width, 1)
+
+        # Non-contiguous projected_qkvz (pack_ba=True with tokens > 1) fails explicitly.
+        packed_scratch = gated_delta.GDNScratch.allocate(
+            tokens, device, world_size=world_size, hidden_size=hidden, pack_ba=True,
+        )
+        with pytest.raises(ValueError, match="contiguous projected_qkvz"):
+            gated_delta.PreparedGDN(
+                module, unfused, source, packed_scratch, state, metadata,
+                mode=mode, session=None, name="gdn_packed",
+            )
