@@ -49,7 +49,8 @@ class Forward:
         output, records, _, observed = self.attention._run(
             self.source, self.metadata, (selected, None, None))
         for name in ("query", "attended", "window_values", "query_low"):
-            getattr(self.scratch, name).copy_(observed[name])
+            if observed[name] is not None:
+                getattr(self.scratch, name).copy_(observed[name])
         self.scratch.output.copy_(output)
         if self.commit is not None:
             self.commit(self.metadata.lengths, staging=records[0].unsqueeze(0),
