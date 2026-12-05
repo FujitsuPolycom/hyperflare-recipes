@@ -27,6 +27,7 @@ from hyperflare_recipes.components.linear import (
     QuantizedProjection,
     UnquantizedProjection,
 )
+from hyperflare_recipes.components.fused_norm_rope_kv import fused_q_kv_norm_rope_swa_write
 from hyperflare_recipes.components.mla_norm_quant import PreparedMLANormQuant
 from hyperflare_recipes.components.mxfp4_indexer import (
     PreparedMXFP4Indexer,
@@ -1545,7 +1546,21 @@ class PreparedAttention:
             if shard_inputs is not None and angle_key in shard_inputs.angles
             else rank_rows(indices.angles[angle_key])
         )
-        if self.fused_qkv_norm_rope:
+        window_values = None
+        if (
+            self.fused_qkv_norm_rope
+            and self.mode == "decode"
+            and self.concurrent_query is None
+            and getattr(self, "window_gather", None) is None
+            and getattr(self, "cr_window_gather", None) is None
+            and self.window_writer.plan.query.cache_format == "deepseek_v41"
+            and self.window_writer.plan.query.snapshot_tokens == 0
+        ):
+            # Writes directly into window_cache; observations["window_values"] remains None.
+            query_low = fused_q_kv_norm_rope_swa_write(
+                projected, self.q_norm_weight, self.kv_norm_weight, layer_angles,
+                window_cache, indices.window_slots, self.eps, page_size=self.window_page_size)
+        elif self.fused_qkv_norm_rope:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
         elif self.norm_quant is None:
@@ -1583,8 +1598,9 @@ class PreparedAttention:
             window_values = self.cr_window_gather.finish(p_win, query)
         elif getattr(self, "window_gather", None) is not None:
             window_values = self.window_gather(window_values)
-        self.window_writer(window_values, indices.window_slots,
-                           history_rows=m.state_rows if self.mode in ("verify", "draft") else None, cache=window_cache)
+        if window_values is not None:
+            self.window_writer(window_values, indices.window_slots,
+                               history_rows=m.state_rows if self.mode in ("verify", "draft") else None, cache=window_cache)
         dependency = window_cache
         selected, candidates, candidate_counts = selection
         records = None

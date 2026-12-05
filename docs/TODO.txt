@@ -432,3 +432,10 @@
     Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
     rejected by pre-sliced draft logit indexing until selector-aware slicing
     is implemented and qualified on MiniMax M3 checkpoints.
+
+[ ] Qualify `fused_q_kv_norm_rope_swa_write`
+    (`hyperflare_recipes/components/fused_norm_rope_kv.py`) through full
+    `ignition export` and `flare run` decode serving benchmarks on SM120
+    (single-host and TP4), SM121/GB10, and SM103. Close when signed cores
+    export and pass native serving qualification and decode latency
+    verification across those targets.
