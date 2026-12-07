@@ -11,6 +11,7 @@ from functools import partial
 
 import torch
 from b12x.attention import sparse_mla
+from b12x.gemm.blockscaled import NVFP4LinearWeight
 from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components.linear import (
@@ -574,8 +575,14 @@ class PreparedGlmMLA:
             ("q_b_proj", scratch.query_residual[:rs_s], scratch.query[:rs_s].view(rs_s, -1)),
             ("o_proj", scratch.expanded[:rs_s].view(rs_s, -1), scratch.output[:rs_s]),
         ):
-            self.projections[key] = prepare_projection(input, active_weights[key], output,
-                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
+            proj_weight = active_weights[key]
+            proj_activation_mode = (
+                "a16" if (isinstance(proj_weight, NVFP4LinearWeight)
+                          and getattr(proj_weight, "activation_global_scale", None) is None)
+                else "auto"
+            )
+            self.projections[key] = prepare_projection(input, proj_weight, output,
+                session=session, name=f"{name}.{key}", workspace=workspace, activation_mode=proj_activation_mode,
                 # Grouped packed qkv_a_proj writes into strided columns of projected_input; scratch.output is dead here.
                 staging=scratch.output if key == "qkv_a_proj" else None)
         if isinstance(active_weights["kv_b_proj"], torch.Tensor):
