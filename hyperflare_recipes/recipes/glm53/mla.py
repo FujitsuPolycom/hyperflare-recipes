@@ -110,16 +110,18 @@ class MLAScratch:
         )
 
     @classmethod
-    def allocate(cls, tokens, heads, blocks, mode, device, *, context_ranks=1, remote=False, gather_context=False):
+    def allocate(cls, tokens, heads, blocks, mode, device, *, context_ranks=1, remote=False,
+                 gather_context=False, empty=False):
         if heads not in (16, 32, 64):
             raise ValueError("GLM MLA scratch requires TP1, TP2 or TP4 head partitions")
         from .dcp import PREFILL_SLICE_ROWS, SLICE_ROWS
 
-        index = IndexScratch.allocate(tokens, blocks, mode, device, context_ranks=context_ranks)
-        def zeros(*shape, dtype=torch.bfloat16):
-            return torch.zeros(shape, dtype=dtype, device=device)
+        index = IndexScratch.allocate(tokens, blocks, mode, device, context_ranks=context_ranks, empty=empty)
+        alloc = torch.empty if empty else torch.zeros
+        def tensor(*shape, dtype=torch.bfloat16):
+            return alloc(shape, dtype=dtype, device=device)
         def buffer(*shape):
-            return zeros(tokens, *shape)
+            return tensor(tokens, *shape)
         # Fused layer-input projection: query 1536, latent 512, index key 128 and index head weights 32.
         projected = buffer(2208)
         prefill = context_ranks > 1 and mode == "prefill"
@@ -138,13 +140,13 @@ class MLAScratch:
 
         window = min(WINDOW_RECORDS, blocks * 256) if prefill and (remote or gather_context) else 0
         return cls(projected, projected[:, :1536], buffer(1536), projected[:, 1536:2048], buffer(512),
-            query, zeros(absorbed, heads, 512), zeros(absorbed, heads, 512), expanded,
-            buffer(4096), zeros(tokens, dtype=torch.int32), index,
-            zeros(exchange, heads * context_ranks, 512), zeros(exchange, heads * context_ranks, 512),
-            zeros(exchange, heads * context_ranks, dtype=torch.float32), zeros(positions, 528, dtype=torch.uint8),
-            zeros(exchange if width else 0, width), zeros(exchange if width else 0, width * context_ranks),
-            zeros(context_ranks if window else 0, window * 528, dtype=torch.uint8),
-            zeros(context_ranks if window else 0, dtype=torch.int64))
+            query, tensor(absorbed, heads, 512), tensor(absorbed, heads, 512), expanded,
+            buffer(4096), tensor(tokens, dtype=torch.int32), index,
+            tensor(exchange, heads * context_ranks, 512), tensor(exchange, heads * context_ranks, 512),
+            tensor(exchange, heads * context_ranks, dtype=torch.float32), tensor(positions, 528, dtype=torch.uint8),
+            tensor(exchange if width else 0, width), tensor(exchange if width else 0, width * context_ranks),
+            tensor(context_ranks if window else 0, window * 528, dtype=torch.uint8),
+            tensor(context_ranks if window else 0, dtype=torch.int64))
 
     def rows(self, tokens, mode):
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
@@ -809,7 +811,7 @@ class PreparedGlmMLA:
         gather = self.context_gather
         s = MLAScratch.allocate(source.shape[0], self.heads, self.blocks, self.mode, self.device,
             context_ranks=self.context_ranks, remote=self.remote,
-            gather_context=gather is not None and gather.uses_records)
+            gather_context=gather is not None and gather.uses_records, empty=True)
         p = self.projections
         projected = p["qkv_a_proj"](source)
         s.projected_input.copy_(projected)
