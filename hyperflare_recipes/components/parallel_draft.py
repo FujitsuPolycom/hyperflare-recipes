@@ -794,14 +794,25 @@ class PreparedParallelDraftRound:
                         if precompute is not None and proposal_steps > 0
                         else None
                     )
+                    precompute_ctx = getattr(self.recurrent, "precompute_context", None)
+                    ctx_proj = (
+                        precompute_ctx(context)
+                        if precompute_ctx is not None and proposal_steps > 0
+                        else None
+                    )
                     for index in range(proposal_steps):
                         target_scores = scores[:, index]
-                        if hid_proj_all is not None:
+                        if hid_proj_all is not None or ctx_proj is not None:
+                            step_kwargs = {"out": target_scores}
+                            if hid_proj_all is not None:
+                                step_kwargs["hid_proj"] = hid_proj_all[index]
+                            if ctx_proj is not None:
+                                step_kwargs["ctx_proj"] = ctx_proj
                             state, logits = self.recurrent.step(
                                 state, markov_token,
                                 hidden[:, index + o.logit_offset].contiguous(), context,
                                 None if base is None else base[:, index],
-                                hid_proj=hid_proj_all[index], out=target_scores,
+                                **step_kwargs,
                             )
                         else:
                             state, logits = self.recurrent.step(

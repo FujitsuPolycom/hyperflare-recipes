@@ -298,6 +298,9 @@ class PreparedRoutedExperts:
         self.output = output
         self.output_source = output
         self.grouped_output = False
+        a16_max_tokens = getattr(experts.plan.activation, "a16_max_tokens", 0)
+        if activation_mode is None and a16_max_tokens:
+            activation_mode = "a16" if source.shape[0] <= a16_max_tokens else experts.plan.activation.mode.value
         apply_weight_on_input = bool(routing is not None and routing.apply_router_weight_on_input)
         if route_output is not None and fused_moe.supports_route_output(
             experts,
