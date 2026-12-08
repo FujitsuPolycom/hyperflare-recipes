@@ -359,3 +359,117 @@ class PreparedDraft:
 
     def __call__(self, metadata):
         return self.forward(metadata)[1], None
+
+
+FUSED_SOFTMAX_MAX_VOCAB: int = 65536
+
+try:
+    import triton as _dspark_triton
+    import triton.language as _dspark_tl
+
+    _HAS_DSPARK_TRITON = True
+except Exception:  # pragma: no cover - CPU-only environments
+    _dspark_triton = None
+    _dspark_tl = None
+    _HAS_DSPARK_TRITON = False
+
+
+if _HAS_DSPARK_TRITON:
+
+    @_dspark_triton.jit
+    def _large_vocab_sanitize_div_kernel(
+        logits_ptr, out_ptr, flags_ptr, stride_in, stride_out, inv_temp,
+        V: _dspark_tl.constexpr, BLOCK: _dspark_tl.constexpr,
+    ):
+        """Multi-CTA sanitize and temperature scale for vocabularies wider than 65,536."""
+        row = _dspark_tl.program_id(0).to(_dspark_tl.int64)
+        offs = _dspark_tl.program_id(1) * BLOCK + _dspark_tl.arange(0, BLOCK)
+        m = offs < V
+        x = _dspark_tl.load(logits_ptr + row * stride_in + offs, mask=m, other=-float("inf")).to(_dspark_tl.float32)
+        is_nan = m & (x != x)
+        is_posinf = m & (x == float("inf"))
+        is_fin = m & (x == x) & (_dspark_tl.abs(x) < float("inf"))
+        if _dspark_tl.sum((is_nan | is_posinf).to(_dspark_tl.int32), axis=0) > 0:
+            _dspark_tl.atomic_or(flags_ptr + row, 1)
+        if _dspark_tl.sum(is_fin.to(_dspark_tl.int32), axis=0) > 0:
+            _dspark_tl.atomic_or(flags_ptr + row, 2)
+        scaled = _dspark_tl.where(
+            is_fin, x * _dspark_tl.full((), inv_temp, dtype=_dspark_tl.float32), -float("inf")
+        )
+        _dspark_tl.store(out_ptr + row * stride_out + offs, scaled, mask=m)
+
+
+def _apply_top_p_nucleus(probs: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Exact top-p nucleus truncation without host synchronization."""
+    sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+    cdf = torch.cumsum(sorted_probs, dim=-1)
+    remove = (cdf - sorted_probs) >= float(top_p)
+    remove[..., 0] = False
+    filtered = torch.where(remove, torch.zeros_like(sorted_probs), sorted_probs)
+    filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+    out = torch.zeros_like(probs)
+    out.scatter_(-1, sorted_idx, filtered)
+    return out
+
+
+def _sanitize_scale_softmax_fp32(logits_2d: torch.Tensor, temp: float) -> tuple[torch.Tensor, torch.Tensor]:
+    f = logits_2d.to(dtype=torch.float32)
+    bad_row = torch.isnan(f).any(dim=-1) | torch.isposinf(f).any(dim=-1) | torch.isneginf(f).all(dim=-1)
+    safe = torch.where(bad_row.unsqueeze(-1), torch.zeros_like(f), f)
+    scaled = torch.where(torch.isneginf(safe), safe, safe / temp)
+    return torch.softmax(scaled, dim=-1), bad_row
+
+
+def draft_step_softmax_gated(
+    logits_2d: torch.Tensor,
+    *,
+    temperature: float,
+    top_p: float = 1.0,
+    fused_softmax_max_vocab: int = FUSED_SOFTMAX_MAX_VOCAB,
+) -> tuple[torch.Tensor, torch.Tensor, str]:
+    """Score Kimi K3.1 DSpark draft logits with a vocabulary-width softmax gate.
+
+    Requires strictly positive finite temperature (non-greedy sampling) and
+    ``top_p`` in ``(0, 1]``. Vocabularies with ``V <= fused_softmax_max_vocab``
+    (default 65,536, covering shortlisted draft vocabularies) execute single-pass
+    FP32 sanitization and softmax. Wider vocabularies (such as full 163,840) run
+    the multi-CTA Triton sanitize-and-scale kernel on CUDA before FP32 softmax,
+    avoiding host synchronization so replay remains CUDA-graph safe.
+    """
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0 or not math.isfinite(1.0 / temp):
+        raise ValueError("greedy or non-finite temperature is unsupported; require finite temperature > 0.0")
+    top_p_f = float(top_p)
+    if not math.isfinite(top_p_f) or not (0.0 < top_p_f <= 1.0):
+        raise ValueError(f"top_p must be finite and in (0, 1], got {top_p!r}")
+    max_vocab = int(fused_softmax_max_vocab)
+    if max_vocab <= 0:
+        raise ValueError(f"fused_softmax_max_vocab must be positive, got {fused_softmax_max_vocab!r}")
+    if logits_2d.ndim != 2 or logits_2d.shape[0] <= 0 or logits_2d.shape[1] <= 0:
+        raise ValueError(f"logits_2d must be non-empty 2D [L, V], got shape {tuple(logits_2d.shape)}")
+
+    rows, vocab = int(logits_2d.shape[0]), int(logits_2d.shape[1])
+    if vocab <= max_vocab:
+        probs, bad_row = _sanitize_scale_softmax_fp32(logits_2d, temp)
+        path_tag = "shortlist_v_le_65536"
+    elif _HAS_DSPARK_TRITON and logits_2d.is_cuda:
+        logits_c = logits_2d.contiguous()
+        scaled = torch.empty((rows, vocab), dtype=torch.float32, device=logits_c.device)
+        flags = torch.zeros((rows,), dtype=torch.int32, device=logits_c.device)
+        block = 4096
+        grid = (rows, _dspark_triton.cdiv(vocab, block))
+        _large_vocab_sanitize_div_kernel[grid](
+            logits_c, scaled, flags, logits_c.stride(0), scaled.stride(0), 1.0 / temp,
+            V=vocab, BLOCK=block, num_warps=8,
+        )
+        bad_row = ((flags & 1) != 0) | ((flags & 2) == 0)
+        scaled = torch.where(bad_row.unsqueeze(-1), torch.zeros_like(scaled), scaled)
+        probs = torch.softmax(scaled, dim=-1)
+        path_tag = "large_vocab_gt_65536"
+    else:
+        probs, bad_row = _sanitize_scale_softmax_fp32(logits_2d, temp)
+        path_tag = "large_vocab_gt_65536"
+
+    if top_p_f < 1.0:
+        probs = _apply_top_p_nucleus(probs, top_p_f)
+    return probs, bad_row, path_tag
