@@ -203,9 +203,9 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("online MXFP8 scope requires online conversion")
         if self.speculative_widths and max(self.speculative_widths) > 8:
             raise ValueError("Kimi K3 draft model supports at most seven draft tokens")
-        if (len(self.devices) not in (8, 16) or len(set(self.devices)) != len(self.devices)
+        if (len(self.devices) not in (4, 8, 16) or len(set(self.devices)) != len(self.devices)
                 or any(d < 0 for d in self.devices)):
-            raise ValueError("Kimi preparation requires eight or sixteen distinct GPUs")
+            raise ValueError("Kimi preparation requires four, eight, or sixteen distinct GPUs")
         if self.context_parallel_size not in (4, 8, 16) or self.context_parallel_size > len(self.devices):
             raise ValueError("Kimi context parallelism requires DCP4, DCP8 or DCP16 within the GPU count")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
