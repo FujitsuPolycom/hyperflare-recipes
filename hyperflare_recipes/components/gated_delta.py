@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cached_property
 import itertools
 from types import SimpleNamespace
@@ -226,6 +226,21 @@ def _validate_geometry(module: torch.nn.Module) -> None:
         raise ValueError("Qwen GDN convolution must not have bias")
 
 
+def _unfused_qkvz_scratch(scratch: GDNScratch) -> GDNScratch:
+    """Repartition contiguous QKVZ backing storage into disjoint contiguous QKV and Z views."""
+    tokens, qkv_width = scratch.projected_qkv.shape
+    z_width = scratch.z.shape[-1]
+    qkv_elems, z_elems = tokens * qkv_width, tokens * z_width
+    if not scratch.projected_qkvz.is_contiguous() or scratch.projected_qkvz.numel() < qkv_elems + z_elems:
+        raise ValueError("non-fused GDN projections require contiguous projected_qkvz scratch storage")
+    flat = scratch.projected_qkvz.view(-1)
+    return replace(
+        scratch,
+        projected_qkv=flat[:qkv_elems].view(tokens, qkv_width),
+        z=flat[qkv_elems:qkv_elems + z_elems].view(tokens, z_width),
+    )
+
+
 class PreparedGDN:
     """One fixed-capacity decode or prefill pipeline over a canonical GDN module.
 
@@ -370,6 +385,8 @@ class PreparedGDN:
         expected.add("out_proj")
         if set(projections) - {"in_proj_ba_replicated"} != expected:
             raise ValueError("GDN requires QKV/Z, packed B/A, and output projection weights")
+        if prepare_projections and partitions is None and not (self.fused_qkvz or self.fused_qkvzba):
+            scratch = self.scratch = _unfused_qkvz_scratch(scratch)
 
         from b12x.gemm.blockscaled import MXFP8LinearWeight
 
