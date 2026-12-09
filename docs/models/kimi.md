@@ -33,12 +33,18 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
 ## `kimi31` (`kimi-k3.1-pro`)
 
 - **Checkpoint and topology:** `moonshotai/Kimi-K3.1-Pro@d9e99b07` (1,454.0 GiB
-  stored / 1,401.9 GiB device, TP8 or TP16 on one host, 1,048,576-token context,
-  128-token local pages = 2,048 global tokens at DCP16,
-  `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1)`). Combines 69 KDA
-  and 24 sparse latent-attention layers (unrotated index Q/K with `rms_norm_eps=1e-5`,
-  power-of-two query scales, `max(absmax, 1e-4)/448` FP32 key scales). Supports
-  `ignition bench kimi-k3.1-pro`.
+  stored / 1,401.9 GiB device, TP4, TP8, or TP16 on one host, 1,048,576-token
+  context, 128-token local pages = 512 / 1,024 / 2,048 global tokens at
+  DCP4 / DCP8 / DCP16, `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1)`).
+  TP4 requires a 4-GPU host or explicit 4-GPU selection with either a checkpoint
+  that fits in 4-GPU VRAM (such as an EXL3 replacement) or `--enable-offload`;
+  automatic planning on 8- and 16-GPU hosts stays on TP8 or TP16, and TP4
+  export and serving are not yet hardware-qualified. `--row-shard-prefill` is
+  restricted to TP16 on SM120/SM121 and cannot accompany `--enable-offload`.
+  Combines 69 KDA and 24 sparse latent-attention layers (unrotated index Q/K
+  with `rms_norm_eps=1e-5`, power-of-two query scales,
+  `max(absmax, 1e-4)/448` FP32 key scales). Supports `ignition bench kimi-k3.1-pro`
+  at TP8 and TP16.
 - **Context parallelism and sparse candidate exchange:** Supports hybrid
   decode context parallelism (`--dcp-size 4|8|16`). With compiled forwards,
   speculation, and `--autotune-effort default|audit`, single-request
@@ -56,7 +62,7 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
   `--online-mxfp8-scope all` (with DFlash2 or GQA DSpark) to convert all
   eligible target and draft projections (attention, shared experts, MoE latents,
   draft QKV/context).
-- **Speculative methods (all require 16 ranks):**
+- **Speculative methods (TP4, TP8, or TP16; TP4 is not yet hardware-qualified):**
   - **Default (`Inferact/Kimi-K3.1-Pro-DSpark-preview@6a2ef20a`):** 5-layer
     causal full-context MLA tapping residual block sums after layers
     75/79/83/87/91 (interleaved YaRN factor 32, theta 1,000,000, explicit

@@ -487,3 +487,13 @@
     classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
+
+[ ] Qualify end-to-end 4-GPU `kimi-k3.1-pro` (TP4/DCP4) export and native
+    `flare run` serving on 4x SM120/SM121 hardware for EXL3 replacement
+    checkpoints and `--enable-offload --offload-only` runs, and replace the
+    estimated `3 << 29` (1.5 GiB) TP4 `graph_bytes` planning allowance with
+    measured values across plain, default full-context DSpark, sliding-window
+    DSpark, and DFlash2 modes. Planning and `PreparationConfig` accept TP4,
+    while `--row-shard-prefill` remains TP16-only and `benchmark_world_sizes`
+    remains `(8, 16)`; close once 4-GPU `ignition export` and `flare run`
+    validation pass and measured TP4 `graph_bytes` are recorded.

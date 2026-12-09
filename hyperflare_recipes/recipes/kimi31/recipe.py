@@ -54,6 +54,20 @@ class Kimi31Parameters(Kimi3Parameters):
         markov_head_choices=("fp8",),
     )
 
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if len(context.gpus) != 4:
+            return tuple(size for size in sizes if size != 4)
+        if not self.tiered_moe_offload.enabled and context.checkpoint is not None:
+            weights_total = (
+                context.recipe.weights_bytes(context.checkpoint, 4, self) * 4
+                if context.recipe is not None
+                else context.checkpoint.device_bytes
+            )
+            if weights_total > sum(gpu.total_bytes for gpu in context.gpus):
+                return tuple(size for size in sizes if size != 4)
+        return sizes
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.speculation is not None:
@@ -141,10 +155,12 @@ RECIPE = Recipe(
     inspect_replacement=_inspect_exl3_replacement,
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
+            4: RankCosts(state_row_bytes=126_384_384, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 4),
             8: RankCosts(state_row_bytes=68_710_400, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),
             16: RankCosts(state_row_bytes=35_450_112, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128 * 16),
         }), draft_bytes=5_569_622_016, label="DFlash2", mixed_prefill=False),
         "dspark": SpeculativeMethod(MappingProxyType({
+            4: RankCosts(state_row_bytes=133_921_024, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 4),
             8: RankCosts(state_row_bytes=68_055_296, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),
             16: RankCosts(state_row_bytes=35_122_432, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128 * 16),
         }), draft_bytes=7_625_920_512),
@@ -153,10 +169,12 @@ RECIPE = Recipe(
     b12x_environment=KIMI3.b12x_environment,
     # Graph storage is a planning allowance; actual graph memory is reported after preparation.
     ranks=MappingProxyType({
+        4: RankCosts(state_row_bytes=124_172_544, page_bytes=2_912_256, graph_bytes=3 << 29, page_tokens=128 * 4),
         8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_912_256, graph_bytes=3 << 29, page_tokens=128 * 8),
         16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_912_256, graph_bytes=9 << 29, page_tokens=128 * 16),
     }),
     plain_ranks=MappingProxyType({
+        4: RankCosts(state_row_bytes=114_532_608, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 4),
         8: RankCosts(state_row_bytes=58_361_088, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),
         16: RankCosts(state_row_bytes=30_275_328, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128 * 16),
     }),
