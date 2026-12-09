@@ -38,6 +38,7 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
@@ -581,7 +582,7 @@ class PreparedDecoderBoundary:
                 fb = val_b.view(s, -1).view(torch.int16)
                 sa = fa.index_select(0, loc_a)
                 sb = fb.index_select(0, loc_b)
-                return torch.where(in_a[:, None], sa, torch.where(in_b[:, None], sb, torch.zeros_like(sa)))
+                return torch.where(in_a[:, None], sa, torch.where(in_b[:, None], sb, 0))
 
             st_a = torch.cat((p_a, c_a.view(s, 16), attn_mix_a), dim=1)
             st_b = torch.cat((p_b, c_b.view(s, 16), attn_mix_b), dim=1)
@@ -694,6 +695,24 @@ def _mean_four_streams_bf16(residual: torch.Tensor) -> torch.Tensor:
               + residual[:, 2].float()) + residual[:, 3].float()) * 0.25
         ).bfloat16()
     return residual.float().mean(1).bfloat16()
+
+
+def _allocate_initial_pre_mix(rows: int, device: torch.device) -> torch.Tensor:
+    """Allocate a persistent read-only [rows, 4] FP32 initial mHC mix with column 0 set to 1."""
+    table = torch.zeros((rows, 4), dtype=torch.float32, device=device)
+    table[:, 0].fill_(1.0)
+    persistent = persistent_copy(table)
+    record_numeric_tensor(persistent)
+    return persistent
+
+
+def _resolve_initial_pre_mix(cached: torch.Tensor | None, rows: int, device: torch.device) -> torch.Tensor:
+    """Return the pre-allocated initial mHC mix when it matches shape and device."""
+    if cached is not None and cached.shape == (rows, 4) and cached.device == device:
+        return cached
+    pre_mix = torch.zeros((rows, 4), dtype=torch.float32, device=device)
+    pre_mix[:, 0].fill_(1.0)
+    return pre_mix
 
 
 class PreparedLayer:
@@ -2927,6 +2946,8 @@ class PreparedDecoder:
         else:
             self.shard_rows_a = self.shard_rows_b = self.shard_offset_a = self.shard_offset_b = None
             shared_shard_rows = None
+        pre_mix_rows = self.shard_tokens if (self.row_shard_dma or self.row_shard_roce) else scratch.embedding.shape[0]
+        self._initial_pre_mix = _allocate_initial_pre_mix(pre_mix_rows, scratch.embedding.device)
         self.layers, carry, prev_defer_mlp_b = [], False, False
         self.engram_overlaps = {}
         self.ffn_engram_overlaps = {}
@@ -3321,26 +3342,22 @@ class PreparedDecoder:
                 skip_embed_prefetch=skip_embed_prefetch,
             )
         has_draft_ctx = draft_ctx is not None
+        cached_pre_mix = getattr(self, "_initial_pre_mix", None)
         if getattr(self, "row_shard_dma", False):
             s_tok = self.shard_tokens
             res_a = torch.index_select(embedding, 0, self.shard_rows_a)[:, None, :].expand(-1, 4, -1).contiguous()
             res_b = torch.index_select(embedding, 0, self.shard_rows_b)[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (res_a, res_b)
-            pre_mix_a = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_a[:, 0].fill_(1)
-            pre_mix_b = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix_b[:, 0].fill_(1)
-            pre_mix = (pre_mix_a, pre_mix_b)
+            pre_mix_init = _resolve_initial_pre_mix(cached_pre_mix, s_tok, embedding.device)
+            pre_mix = (pre_mix_init, pre_mix_init)
         elif getattr(self, "row_shard_roce", False):
             s_tok = self.shard_tokens
             res_sh = torch.index_select(embedding, 0, self.shard_rows)[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (res_sh,)
-            pre_mix = torch.zeros((s_tok, 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
+            pre_mix = _resolve_initial_pre_mix(cached_pre_mix, s_tok, embedding.device)
         else:
             residual = embedding[:, None, :].expand(-1, 4, -1).contiguous()
-            pre_mix = torch.zeros((embedding.shape[0], 4), dtype=torch.float32, device=embedding.device)
-            pre_mix[:, 0].fill_(1)
+            pre_mix = _resolve_initial_pre_mix(cached_pre_mix, embedding.shape[0], embedding.device)
             incoming = (residual,)
         indices = self.window_metadata(metadata)
         shard_inputs = None
@@ -3407,11 +3424,8 @@ class PreparedDecoder:
                 page_table=sh_pt,
                 requests=sh_req,
             )
-        if getattr(self, "row_shard_attention", False):
-            selection = ((None, None), None, None)
-        else:
-            selection_rows = self.shard_tokens if getattr(self, "row_shard_roce_attn", False) else embedding.shape[0]
-            selection = (torch.full((selection_rows, 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+        selection = (((None, None), None, None) if getattr(self, "row_shard_attention", False)
+                     else (None, None, None))
         staging = (None if self.staging_shape is None else torch.empty(
             self.staging_shape, dtype=torch.uint8, device=embedding.device))
         if self.encoder_only:
@@ -3441,8 +3455,7 @@ class PreparedDecoder:
                 metadata = suffix.metadata
                 indices = self.suffix_window_metadata(metadata, replay_start=suffix.replay_start)
                 boundary = state, attn_mix
-                selection = (torch.full((metadata.positions.numel(), 512), -1,
-                                       dtype=torch.int32, device=embedding.device), None, None)
+                selection = (None, None, None)
                 image_mask = metadata.token_ids >= 129280 if has_image_mask else None
             if aux_inputs is not None and index in self.aux_layers:
                 aux_inputs[self.aux_layers.index(index)] = incoming[0]

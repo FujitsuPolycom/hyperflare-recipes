@@ -1256,7 +1256,7 @@ def test_prepared_decoder_roce_row_shard_eligibility_and_embedding_partition(mon
         decoded = (res_sh[:, 0, 0].float() * 256.0 + res_sh[:, 0, 1].float()).to(torch.int64).tolist()
         assert decoded == list(range(s0, s0 + shard_tokens))
         assert torch.all(pre_mix_sh[:, 0] == 1.0) and torch.all(pre_mix_sh[:, 1:] == 0.0)
-        assert selection[0].shape == (shard_tokens, 512)
+        assert selection == (None, None, None)
 
     # Terminal prefill row-shards encoder layers 0..19 + boundary only, leaving decoder suffix 20..39 full-row.
     term_dec, _, term_layers, term_boundaries, _ = _build_roce_decoder_for_eligibility(
@@ -1288,7 +1288,7 @@ def test_prepared_decoder_roce_row_shard_eligibility_and_embedding_partition(mon
             for layer in no_attn_layers
         )
         no_attn_dec(metadata)
-        assert no_attn_inputs[0][2][0].shape == (tokens, 512)
+        assert no_attn_inputs[0][2] == (None, None, None)
 
 
 @pytest.mark.parametrize(
@@ -2416,7 +2416,7 @@ def test_prepared_decoder_roce_row_shard_tp3_eligibility_and_embedding_partition
         decoded = (res_sh[:, 0, 0].float() * 256.0 + res_sh[:, 0, 1].float()).to(torch.int64).tolist()
         assert decoded == list(range(s0, s0 + shard_tokens))
         assert torch.all(pre_mix_sh[:, 0] == 1.0) and torch.all(pre_mix_sh[:, 1:] == 0.0)
-        assert selection[0].shape == (shard_tokens, 512)
+        assert selection == (None, None, None)
 
     # Terminal prefill row-shards encoder layers 0..19 + boundary only, leaving decoder suffix 20..39 full-row.
     term_dec, _, term_layers, term_boundaries, _ = _build_roce_decoder_for_eligibility(

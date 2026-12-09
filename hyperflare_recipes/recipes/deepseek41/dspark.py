@@ -11,7 +11,9 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionIndices, Rotary, normalize
-from .decoder import PreparedLayer, _link_fused_mhc_layers
+from .decoder import (
+    PreparedLayer, _allocate_initial_pre_mix, _link_fused_mhc_layers, _resolve_initial_pre_mix,
+)
 
 
 class PreparedDraft:
@@ -33,6 +35,12 @@ class PreparedDraft:
             self.embedding = backbone.embedding
             self.window_metadata = backbone.window_metadata
             self.layers = backbone.layers
+            backbone_pre_mix = getattr(backbone, "_initial_pre_mix", None)
+            self._initial_pre_mix = (
+                backbone_pre_mix
+                if backbone_pre_mix is not None
+                else _allocate_initial_pre_mix(scratch.embedding.shape[0], scratch.embedding.device)
+            )
         else:
             self.embedding = PreparedEmbedding(weights.embedding, metadata.token_ids, scratch.embedding,
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
@@ -47,6 +55,9 @@ class PreparedDraft:
                 window_metadata=self.window_metadata, examples=examples)
                 for i, layer in enumerate(weights.draft.layers))
             _link_fused_mhc_layers(self.layers)
+            self._initial_pre_mix = _allocate_initial_pre_mix(
+                scratch.embedding.shape[0], scratch.embedding.device,
+            )
         if logit_slice is not None:
             rows = metadata.starts.numel()
             if rows <= 0 or metadata.positions.numel() % rows != 0:
@@ -87,10 +98,11 @@ class PreparedDraft:
     def __call__(self, metadata):
         embedding = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         incoming = (embedding[:, None, :].expand(-1, 4, -1).contiguous(),)
-        pre_mix = torch.zeros((embedding.shape[0], 4), dtype=torch.float32, device=embedding.device)
-        pre_mix[:, 0].fill_(1)
+        pre_mix = _resolve_initial_pre_mix(
+            getattr(self, "_initial_pre_mix", None), embedding.shape[0], embedding.device,
+        )
         indices = self.window_metadata(metadata)
-        selection = (torch.full((embedding.shape[0], 512), -1, dtype=torch.int32, device=embedding.device), None, None)
+        selection = (None, None, None)
         for layer in self.layers:
             incoming, pre_mix, _, selection = layer(incoming, pre_mix, metadata, indices, selection)
         residual, = incoming

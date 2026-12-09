@@ -240,7 +240,7 @@ class PreparedTableRequests:
 
     def __call__(self, metadata):
         m = metadata
-        raw_history = torch.zeros((m.starts.numel(), 3), dtype=torch.int64, device=m.starts.device)
+        raw_history = torch.empty((m.starts.numel(), 3), dtype=torch.int64, device=m.starts.device)
         gather_rows(self.pool.region("engram_history"), m.state_rows, raw_history)
         columns = torch.arange(3, device=m.starts.device)
         raw = torch.where(columns >= 3 - m.starts[:, None], raw_history, 2)
