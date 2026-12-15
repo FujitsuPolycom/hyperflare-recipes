@@ -34,7 +34,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import AttentionIndices, PreparedBF16GroupedOutputProjection, Rotary, normalize
-from .decoder import PreparedLayer
+from .decoder import PreparedLayer, _allocate_initial_pre_mix, _resolve_initial_pre_mix
 
 
 @triton.jit
@@ -527,6 +527,7 @@ class PreparedDFly2Draft:
         self.local_logit_dtype = torch.bfloat16
         self.window_offsets = persistent_copy(torch.arange(128, dtype=torch.int64, device=device))
         record_numeric_tensor(self.window_offsets)
+        self._initial_pre_mix = _allocate_initial_pre_mix(tokens, device)
         register_finalizer(session, self.release_outputs)
 
     def release_outputs(self):
@@ -573,8 +574,7 @@ class PreparedDFly2Draft:
         idx_lengths_tok = torch.where(live, metadata.starts[metadata.requests].clamp(max=512), 0).to(torch.int32)
 
         incoming = (embedding[:, None, :].expand(-1, 4, -1).contiguous(),)
-        pre_mix = torch.zeros((b * block, 4), dtype=torch.float32, device=dev)
-        pre_mix[:, 0].fill_(1.0)
+        pre_mix = _resolve_initial_pre_mix(getattr(self, "_initial_pre_mix", None), b * block, dev)
         indices = self.window_metadata(metadata)
         for ordinal, layer in enumerate(self.layers):
             layer_sel = (saved_per_layer[ordinal][metadata.requests], idx_lengths_tok, None)
