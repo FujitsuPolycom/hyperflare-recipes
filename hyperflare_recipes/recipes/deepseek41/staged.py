@@ -94,7 +94,7 @@ from .tp3_policy import DeepSeek41TP3Policy
 
 
 DEFAULT_ROW_SHARD_MAX_TOKENS = 6144
-_ALL_NS_EXCLUDE = ("cute_megakernel", "steering", "tiered_moe_offload", "tiered_moe_weights")
+_ALL_NS_EXCLUDE = ("cute_megakernel", "steering", "tailskip", "tiered_moe_offload", "tiered_moe_weights")
 
 
 def _short_sig_tag(signature_tuple) -> str:
@@ -833,6 +833,7 @@ def _stage_namespace_exclude(
     if not allow_moe_offload or not any(_layer_has_parked_experts(layer) for layer in layers):
         excluded.add("tiered_moe_offload")
         excluded.add("tiered_moe_weights")
+    excluded.add("tailskip")
     return tuple(sorted(excluded))
 
 
@@ -2542,7 +2543,7 @@ class _PackedTargetStemStage:
         cap = p.confidence_output.shape[1]
         block_cap = triton.next_power_of_2(cap)
 
-        admitted = p.allocator(confidence, slots, submitted, source_valid, prefix_lim, q_lengths)
+        admitted = p._allocate_prefixes(confidence, slots, submitted, source_valid, prefix_lim, q_lengths)
         prepublished_raw_history = None
         if not p.fused_gather and p.validation is not None:
             stub_proposal = DraftProposalState(
@@ -2569,6 +2570,7 @@ class _PackedTargetStemStage:
             else:
                 admitted = admitted & (~submitted | (agr_row == p.world)).all()
                 q_lengths.copy_(torch.where(admitted, q_lengths, 0))
+            p._clear_rejected_tailskip_sentinels(admitted)
 
         pad = t.width - s.width
         if pad > 0:
@@ -3333,7 +3335,7 @@ def _build_verify_or_packed_stages(
         prop_exclude = tuple(
             sorted(
                 set(base_exclude)
-                | {"steering", "tiered_moe_offload", "tiered_moe_weights"}
+                | {"steering", "tailskip", "tiered_moe_offload", "tiered_moe_weights"}
                 | (set() if draft_uses_cute else {"cute_megakernel"})
             )
         )
@@ -3419,6 +3421,9 @@ def _build_verify_or_packed_stages(
             len(verify_r2_comp_layers),
             _layer_structural_signature(decoder.layers[0], in_mode="single", out_mode=l0_out_mode),
         )
+        tailskip_cutoff = getattr(packed.allocator, "min_survival_cutoff", None)
+        if tailskip_cutoff is not None:
+            stem_sig = (*stem_sig, "tailskip", float(tailskip_cutoff))
         stages.append(
             CompiledStage(
                 key=f"ds41_packed_stem_b{target.batch}_w{target.width}_p{tokens}_{_short_sig_tag(stem_sig)}",
