@@ -50,7 +50,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
+from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime, warmup_wait
 from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation import core_snapshot
@@ -100,7 +100,7 @@ from hyperflare_recipes.components.packed_prefill import (
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
-from .recipe import DeepSeek41Parameters, RECIPE
+from .recipe import DeepSeek41Parameters, RECIPE, _validate_tailskip_settings
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
@@ -132,7 +132,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("cute_megakernel", "steering")
+FORWARD_NAMESPACE_KEYS = ("cute_megakernel", "steering", "tailskip")
 
 
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
@@ -156,12 +156,15 @@ def forward_namespace_exclude_for(
     encoder_only: bool = False,
     weights=None,
     uses_cute_megakernel: bool = False,
+    uses_tailskip_allocator: bool = False,
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     if kind in ("vision", "resume", "init", "restore", "snapshot"):
         return FORWARD_NAMESPACE_KEYS
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
-        exclude = [] if uses_cute_megakernel else ["cute_megakernel"]
+        exclude = ["tailskip"]
+        if not uses_cute_megakernel:
+            exclude.append("cute_megakernel")
         decoder_start = (
             None
             if weights is None
@@ -172,7 +175,29 @@ def forward_namespace_exclude_for(
             if steering is None or all(layer >= decoder_start for layer in steering.layers):
                 exclude.append("steering")
         return tuple(sorted(exclude))
-    return ()
+    return () if uses_tailskip_allocator else ("tailskip",)
+
+
+def _forward_namespace_exclude(forward, kind: str, *, encoder_only: bool = False, weights=None) -> tuple[str, ...]:
+    """Resolve compilation namespace exclusions for one prepared forward."""
+    from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+
+    inner_forward = getattr(forward, "forward", forward)
+    uses_cute = any(
+        getattr(layer, "cute_megakernel", None) is not None
+        for layer in getattr(getattr(inner_forward, "decoder", None), "layers", ())
+    )
+    uses_tailskip = (
+        isinstance(inner_forward, PreparedPackedSpeculativeRound)
+        and inner_forward.target.batch == 1
+    )
+    return forward_namespace_exclude_for(
+        kind,
+        encoder_only=encoder_only,
+        weights=weights,
+        uses_cute_megakernel=uses_cute,
+        uses_tailskip_allocator=uses_tailskip,
+    )
 
 
 def _has_terminal_prefill_op() -> bool:
@@ -580,6 +605,14 @@ class PreparationConfig(BasePreparationConfig):
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
 
+    @property
+    def tailskip(self) -> str:
+        return self.parameters.tailskip
+
+    @property
+    def tailskip_min_survival(self) -> float | None:
+        return self.parameters.tailskip_min_survival
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -670,6 +703,9 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 DSpark requires adaptive packed GPU rounds")
         elif self.packed_verification or self.draft_prefix_selection != "cpu" or self.speculation_reference_graphs:
             raise ValueError("packed GPU speculation requires positive DSpark draft depth")
+        _validate_tailskip_settings(
+            self.tailskip, self.tailskip_min_survival, drafting=drafting, exc_type=ValueError
+        )
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         if type(self.stream_overlap) is not bool:
@@ -695,6 +731,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+            if self.tailskip != "off":
+                raise ValueError("reference SM103 preparation does not support --tailskip")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -901,6 +939,212 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def completion_token_capacity(self):
         return max(self.speculative_widths) if self.dspark else 1
+
+
+def derive_tailskip_cutoff(t_floor_ms: float, t_full_ms: float, *, steps: int = 6) -> float | None:
+    """Derive a causal survival cutoff from paired same-graph verify timings.
+
+    Returns ``None`` (AUTO-OFF, unmodified stock graph) for invalid or non-finite timings
+    and on flat or low-slope hardware where skipping dead verify rows does not save enough
+    time to justify pruning.
+    """
+    if type(steps) is not int or steps < 1 or not (
+        math.isfinite(t_floor_ms) and math.isfinite(t_full_ms) and t_floor_ms > 0.0 and t_full_ms > 0.0
+    ):
+        return None
+    slope_ratio = t_full_ms / t_floor_ms
+    delta_t_ms = (t_full_ms - t_floor_ms) / float(steps)
+    rel_dt = delta_t_ms / (0.5 * (t_full_ms + t_floor_ms))
+    if slope_ratio < 1.15 or delta_t_ms < 0.40 or rel_dt < 0.025:
+        return None
+    return round(min(max(2.0 * rel_dt, 0.08), 0.22), 4)
+
+
+def _calibrate_tailskip_cutoff(
+    forwards, *, config, blocks, device, pool, session, collective, coordinator,
+    core_storage, unbacked_dynamic=None, has_steering=False, progress=None,
+) -> float | None:
+    """Configure or auto-calibrate TailSkip on ``B=1`` packed speculative rounds.
+
+    TailSkip is scoped strictly to ``batch == 1`` packed rounds; all ``batch >= 2``
+    packed rounds remain unconditionally on the stock allocator. In ``auto`` mode,
+    measures paired same-graph verify latency at floor length ``2`` versus full
+    ``B=1`` packed capacity ``p_cal``, broadcasts the root-rank decision
+    bit-identically, and restores/re-releases any unmapped dynamic KV/state regions
+    around the calibration window. Returns ``None`` without enabling pruning when no
+    ``B=1`` candidate exceeds the floor length or when the measured latency slope
+    falls below threshold.
+    """
+    import gc
+    import statistics
+    import torch.distributed as dist
+    from hyperflare_recipes.components.causal_prefix import TAILSKIP_MIN_L
+    from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+    from ignition.preparation.capture import _seed_auxiliary_workspaces, _seed_warmup_workspaces, _warmup_stream
+
+    unwrapped = []
+    for fwd in forwards.values():
+        while hasattr(fwd, "forward"):
+            fwd = fwd.forward
+        if isinstance(fwd, PreparedPackedSpeculativeRound):
+            unwrapped.append(fwd)
+    packed = list(dict.fromkeys(unwrapped))
+    if not packed:
+        raise ValueError(f"--tailskip {config.tailskip} found no prepared packed speculative rounds")
+    root_rank = coordinator.ranks[0] if coordinator is not None else 0
+    is_rank0 = not dist.is_initialized() or dist.get_rank() == root_rank
+    b1 = [f for f in packed if f.target.batch == 1]
+    def _apply_cutoff(value: float | None) -> None:
+        for fwd in b1:
+            fwd.allocator.configure_tailskip(value)
+        if value is not None and session is not None and hasattr(session, "forward_namespace"):
+            from b12x.preparation import FrozenMapping
+
+            session.forward_namespace = FrozenMapping({**session.forward_namespace.to_dict(), "tailskip": value})
+
+    if config.tailskip == "on":
+        if not b1:
+            raise ValueError("--tailskip on found no B=1 prepared packed speculative rounds")
+        cutoff = 0.15 if config.tailskip_min_survival is None else float(config.tailskip_min_survival)
+        _apply_cutoff(cutoff)
+        if progress is not None and is_rank0:
+            progress(f"TailSkip explicit ON (B=1 only): min_survival={cutoff:.4f} min_l={TAILSKIP_MIN_L}")
+        return cutoff
+
+    b1_cal = [f for f in b1 if f.target.target_token_capacity > TAILSKIP_MIN_L]
+    if not b1_cal:
+        if is_rank0 and progress is not None:
+            progress(
+                f"TailSkip auto-calibration skipped (no B=1 packed candidate with capacity > {TAILSKIP_MIN_L}) "
+                "-> AUTO-OFF (unmodified stock graph)"
+            )
+        return None
+    cand = next((f for f in b1_cal if f.target.target_token_capacity == 8), None) or max(
+        b1_cal, key=lambda f: f.target.target_token_capacity
+    )
+    verify_decoder = cand.target.decoder
+    p_cal = int(cand.target.target_token_capacity)
+    steps = p_cal - TAILSKIP_MIN_L
+
+    def _barrier(tag):
+        if coordinator is not None:
+            coordinator.barrier(tag, coordinator.ranks)
+
+    warmup_pool = core_storage.warmup_pool() if hasattr(core_storage, "warmup_pool") else None
+    transient_ctx = transient_storage_context(core_storage)
+    cal_stream = _warmup_stream(device)
+    _seed_warmup_workspaces(cal_stream, device, warmup_pool)
+    _seed_auxiliary_workspaces(session, device, warmup_storage=core_storage, pool=warmup_pool)
+
+    def _run_calibration():
+        cal_graph = None
+        cal_pool = core_storage.trial_graph_pool() if hasattr(core_storage, "trial_graph_pool") else torch.cuda.MemPool()
+        try:
+            cal_meta = Metadata.allocate(p_cal, 1, blocks, device, samples=p_cal, steering=has_steering)
+            starts = torch.tensor([64], dtype=torch.int64, device=device)
+            state_rows = torch.tensor([1], dtype=torch.int64, device=device)
+            pages_in = torch.full((1, blocks), -1, dtype=torch.int32, device=device)
+            pages_in[0, 0] = 0
+            if blocks > 1:
+                pages_in[0, 1] = 1
+            tokens = torch.arange(1, p_cal + 1, dtype=torch.int64, device=device).unsqueeze(0) * 1001
+            live_rows = torch.tensor([1], dtype=torch.int32, device=device)
+            steering_scales = torch.zeros((1,), dtype=torch.float32, device=device) if has_steering else None
+            len_floor = torch.tensor([TAILSKIP_MIN_L], dtype=torch.int32, device=device)
+            len_full = torch.tensor([p_cal], dtype=torch.int32, device=device)
+            dec_kw = {}
+            if getattr(verify_decoder, "accepts_draft_ctx", False):
+                dec_kw["draft_ctx"] = torch.zeros((p_cal, 5120), dtype=torch.bfloat16, device=device)
+            if getattr(verify_decoder, "accepts_draft_surv", False):
+                dec_kw["draft_surv"] = torch.ones((p_cal,), dtype=torch.float32, device=device)
+
+            def _set_len(l_buf):
+                cal_meta.set(starts, l_buf, state_rows, pages_in, tokens, live_rows, steering_scales=steering_scales)
+
+            _set_len(len_full)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            _barrier("tailskip_cal_warm")
+            with warmup_wait(collective, coordinator), torch.cuda.stream(cal_stream):
+                verify_decoder(cal_meta, **dec_kw)
+            cal_stream.synchronize()
+
+            cal_graph = torch.cuda.CUDAGraph()
+            comm_ctx = contextlib.nullcontext() if collective is None else collective.capture(stream=cal_stream)
+            _barrier("tailskip_cal_capture")
+            with comm_ctx, session.capture(), torch.cuda.graph(cal_graph, pool=cal_pool.id, stream=cal_stream):
+                verify_decoder(cal_meta, **dec_kw)
+            cal_stream.synchronize()
+
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_end = torch.cuda.Event(enable_timing=True)
+
+            def _replay(tag, l_buf):
+                with torch.cuda.stream(cal_stream):
+                    _set_len(l_buf)
+                cal_stream.synchronize()
+                _barrier(tag)
+                with torch.cuda.stream(cal_stream):
+                    ev_start.record(cal_stream)
+                    cal_graph.replay()
+                    ev_end.record(cal_stream)
+                ev_end.synchronize()
+                return float(ev_start.elapsed_time(ev_end))
+
+            for idx, l_buf in enumerate((len_full, len_floor)):
+                _replay(f"tailskip_cal_wu_{idx}", l_buf)
+
+            schedule = (len_floor, len_full, len_full, len_floor) * 3
+            floor_samples, full_samples = [], []
+            for idx, l_buf in enumerate(schedule):
+                ms = _replay(f"tailskip_cal_t_{idx}", l_buf)
+                (floor_samples if l_buf is len_floor else full_samples).append(ms)
+            return float(statistics.median(floor_samples)), float(statistics.median(full_samples))
+        finally:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            if cal_graph is not None:
+                cal_graph.reset()
+                del cal_graph
+            del cal_pool
+
+    restored_dynamic = bool(unbacked_dynamic)
+    if restored_dynamic:
+        _restore_dynamic_regions(unbacked_dynamic)
+    try:
+        pool.clear_for_preparation()
+        with torch.no_grad(), transient_ctx:
+            t_floor_ms, t_full_ms = _run_calibration()
+            gc.collect()
+    finally:
+        pool.clear_for_preparation()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        if restored_dynamic:
+            _release_dynamic_regions(core_storage, unbacked_dynamic)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    cutoff = derive_tailskip_cutoff(t_floor_ms, t_full_ms, steps=steps) if is_rank0 else None
+    if coordinator is not None:
+        box = [cutoff]
+        dist.broadcast_object_list(box, src=root_rank, group=coordinator.group)
+        cutoff = box[0]
+    _apply_cutoff(cutoff)
+    if is_rank0 and progress is not None:
+        slope = (t_full_ms / t_floor_ms) if (math.isfinite(t_floor_ms) and t_floor_ms > 0.0) else 0.0
+        dt = (t_full_ms - t_floor_ms) / float(steps) if (math.isfinite(t_floor_ms) and math.isfinite(t_full_ms)) else 0.0
+        status = (
+            f"AUTO-ON (B=1 only) min_survival={cutoff:.4f} min_l={TAILSKIP_MIN_L}"
+            if cutoff is not None
+            else "AUTO-OFF (unmodified stock graph)"
+        )
+        progress(
+            f"TailSkip auto-calibration (P={p_cal}, L={TAILSKIP_MIN_L}->{p_cal}): "
+            f"t_floor={t_floor_ms:.2f}ms t_full={t_full_ms:.2f}ms slope={slope:.2f}x "
+            f"delta_t={dt:.2f}ms/tok -> {status}"
+        )
+    return cutoff
 
 
 def _packed_proposal_depth(batch: int, packed_tokens: int, max_drafts: int) -> int:
@@ -3193,13 +3437,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
-            inner_forward = getattr(forward, "forward", forward)
-            uses_cute = any(
-                getattr(layer, "cute_megakernel", None) is not None
-                for layer in getattr(getattr(inner_forward, "decoder", None), "layers", ())
-            )
-            exclude = forward_namespace_exclude_for(
-                kind, encoder_only=encoder_only, weights=weights, uses_cute_megakernel=uses_cute,
+            exclude = _forward_namespace_exclude(
+                forward, kind, encoder_only=encoder_only, weights=weights,
             )
             if exclude:
                 forward.compilation_namespace_exclude = exclude
@@ -3522,6 +3761,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if core_storage is not None and hasattr(core_storage, "seal_low_window"):
             core_storage.seal_low_window()
         _register_cublas_auxiliary_streams(session, device, policy=policy)
+        tailskip_cutoff = None
+        if config.tailskip != "off":
+            with phase(progress, "Calibrate TailSkip cutoff"):
+                tailskip_cutoff = _calibrate_tailskip_cutoff(
+                    forwards, config=config, blocks=blocks, device=device, pool=pool,
+                    session=session, collective=collective, coordinator=coordinator,
+                    core_storage=core_storage, unbacked_dynamic=unbacked_dynamic,
+                    has_steering=has_steering, progress=progress,
+                )
         _before_run = None
         if tight_tp3_resident:
             def _before_run(_name):
@@ -3624,6 +3872,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "row_shard_attention": config.row_shard_attention,
         "packed_prefill": config.packed_prefill,
         "packed_prefill_shapes": packed_shapes,
+        "tailskip": config.tailskip,
+        "tailskip_cutoff": tailskip_cutoff,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,

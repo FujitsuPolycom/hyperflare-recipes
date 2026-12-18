@@ -477,6 +477,19 @@ class PreparedPackedSpeculativeRound:
             return table_requests.publish_first_layer(early_meta)
         return table_requests(early_meta)
 
+    def _allocate_prefixes(self, *args):
+        """Invoke ``self.allocator`` with TailSkip frame kwargs only when TailSkip is active."""
+        allocator = self.allocator
+        if getattr(allocator, "min_survival_cutoff", None) is not None:
+            return allocator(*args, conf_frame_out=self.confidence_output, frame=self.source.owner.frame)
+        return allocator(*args)
+
+    def _clear_rejected_tailskip_sentinels(self, admitted):
+        """Clear ``-1.0`` TailSkip sentinels on rows rejected by cross-rank validation."""
+        allocator = self.allocator
+        if getattr(allocator, "min_survival_cutoff", None) is not None:
+            allocator.clear_rejected(self.confidence_output, self.source.owner.frame, admitted)
+
     def __call__(self, *, on_tokens_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None):
         s, t = self.source, self.target
         o, batch = s.owner, s.batch
@@ -572,10 +585,11 @@ class PreparedPackedSpeculativeRound:
                 torch.library.wrap_triton(_apply_validation_agreement_kernel)[(1,)](
                     adm, submitted, agr_row, q_lengths, new_admitted, B=batch, WORLD=self.world, BLOCK_B=block_b, num_warps=1
                 )
-                return new_admitted
-            new_adm = adm & (~submitted | (agr_row == self.world)).all()
-            q_lengths.copy_(torch.where(new_adm, q_lengths, 0))
-            return new_adm
+            else:
+                new_admitted = adm & (~submitted | (agr_row == self.world)).all()
+                q_lengths.copy_(torch.where(new_admitted, q_lengths, 0))
+            PreparedPackedSpeculativeRound._clear_rejected_tailskip_sentinels(self, new_admitted)
+            return new_admitted
 
         if self.fused_gather and slots.is_cuda:
             send = torch.empty(self.send_shape, dtype=torch.uint8, device=slots.device)
@@ -620,8 +634,8 @@ class PreparedPackedSpeculativeRound:
                 num_warps=4,
             )
             confidence = masked_conf
-            admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+            admitted = PreparedPackedSpeculativeRound._allocate_prefixes(
+                self, confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch],
             )
             prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
         elif self.broadcast is None:
@@ -654,8 +668,8 @@ class PreparedPackedSpeculativeRound:
                     & (confidence <= 1).all(1)
                 )
                 confidence = _publish_confidence_eager(confidence)
-            admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+            admitted = PreparedPackedSpeculativeRound._allocate_prefixes(
+                self, confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch],
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)
@@ -697,8 +711,8 @@ class PreparedPackedSpeculativeRound:
                 confidence = masked_conf
             else:
                 confidence = _publish_confidence_eager(confidence)
-            admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+            admitted = PreparedPackedSpeculativeRound._allocate_prefixes(
+                self, confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch],
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)

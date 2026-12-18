@@ -74,6 +74,28 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
+  - `--tailskip {off,auto,on}` / `--tailskip-min-survival`:
+    DeepSeek-only causal survival tail pruning inside `PreparedCausalPrefixAllocation`
+    (default `off`), scoped strictly to `B=1` packed speculative rounds (`B >= 2`
+    rounds remain unconditionally on the stock allocator) with a fixed minimum
+    admitted length of `2` draft-plus-target tokens (`TAILSKIP_MIN_L = 2`, or
+    `1` when a row's prefix limit is `1`). Requires positive learned draft
+    depth (`--mtp-draft-tokens >= 1`) and an Ignition/Helios build declaring
+    `-1.0` `proposal_confidence` economic-cut support; rejected with
+    `UsageError` on SM103 reference preparation or when
+    `--tailskip-min-survival` is paired with `--tailskip off` or `auto`. Under
+    `--tailskip on`, omitting `--tailskip-min-survival` defaults to `0.15`.
+    Under `--tailskip auto`, measures paired same-graph verify latency at floor
+    length `2` versus full `B=1` packed capacity during preparation and leaves
+    the stock allocator unchanged (`AUTO-OFF`) on flat-slope hardware or when no
+    eligible `B=1` candidate exists. Economically pruned suffix depths publish
+    exact `-1.0` into `proposal_confidence` for Helios and clear `-1.0`
+    sentinels to `0.0` when cross-rank cohort validation rejects a round.
+    Qualified for DeepSeek-V4.1-Flash-1214 TP4 serving on GB10/SM121 closed
+    RoCE ring (16,384 prefill chunk, `AUTO-ON`) and discrete SM120 workstation
+    (`AUTO-OFF` / explicit `on`); remaining checkpoints, chunk sizes,
+    topologies, hardware targets, and recipes are tracked in
+    [docs/TODO.txt](../TODO.txt).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
     cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
