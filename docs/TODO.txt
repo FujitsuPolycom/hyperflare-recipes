@@ -642,3 +642,14 @@
     execution. Single-host SM120 TP1 and TP2 text, Pixtral vision, and depth-3
     MTP serving are qualified; see `docs/models/mistral.md`. Close once each
     remaining topology passes core export and native serving parity checks.
+
+[ ] Qualify `B=1`-scoped `--tailskip {auto,on}` end-to-end with the matching
+    Helios `-1.0` economic-cut reader across DeepSeek-V4.1-Flash-1214 and 1017
+    on GB10/SM121 (staged `TP4` closed RoCE ring at 16,384 and 8,192 prefill
+    chunks), discrete SM120 (including tight PCIe `TP3` unmap/restore and
+    `TP4`), SM103, DFly2, switched RoCE / open chain / PCIe DMA, tiered
+    offload, and non-DeepSeek packed speculative recipes (MiniMax and Parallax
+    OFF non-regression). Close once exported-core serving parity, isolated
+    single-variable `B=1` + `C=2/4/8` non-regression A/B throughput with
+    per-rank `VmSwap`/RSS, and TP4 distributed calibration bit-identity checks
+    pass.

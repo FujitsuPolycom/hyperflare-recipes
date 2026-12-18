@@ -146,6 +146,36 @@ class _DeepSeek41ScaleCompressionParameters(ExpertScaleCompressionParameters):
         )
 
 
+def _has_proposal_confidence_economic_cut_support() -> bool:
+    """Return True when installed Ignition declares the -1.0 TailSkip sentinel contract."""
+    from ignition.preparation import execution as ignition_exec
+
+    return getattr(ignition_exec, "PROPOSAL_CONFIDENCE_ECONOMIC_CUT_SENTINEL", None) == -1.0
+
+
+def _validate_tailskip_settings(
+    tailskip: str,
+    min_survival: float | None,
+    *,
+    drafting: bool,
+    exc_type: type[Exception] = ValueError,
+) -> None:
+    if tailskip not in ("off", "auto", "on"):
+        raise exc_type("--tailskip must be 'off', 'auto', or 'on'")
+    if min_survival is not None:
+        if isinstance(min_survival, bool) or not isinstance(min_survival, (int, float)) or not (0.0 < float(min_survival) <= 1.0):
+            raise exc_type("--tailskip-min-survival must be finite and in (0, 1]")
+        if tailskip != "on":
+            raise exc_type("--tailskip-min-survival requires --tailskip on")
+    if tailskip != "off":
+        if not drafting:
+            raise exc_type("--tailskip requires positive learned draft depth")
+        if not _has_proposal_confidence_economic_cut_support():
+            raise exc_type(
+                "--tailskip requires an Ignition/Helios build with -1.0 proposal_confidence economic-cut support"
+            )
+
+
 @dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
@@ -225,6 +255,29 @@ class DeepSeek41Parameters(RecipeParameters):
         help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
              " short and prefix-warmed prompt bursts",
         status_label=lambda v: "packed prefill" if v else None,
+    )
+    tailskip: str = param(
+        "off",
+        flag="--tailskip",
+        group="advanced options",
+        choices=("off", "auto", "on"),
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        default_label="off",
+        help="prune low-survival B=1 speculative verification tails via causal confidence cutoff"
+             " (min length 2; auto calibrates from same-graph verify latency; on defaults to 0.15)",
+        status_label=lambda v: f"tailskip ({v})" if v != "off" else None,
+    )
+    tailskip_min_survival: float | None = param(
+        None,
+        flag="--tailskip-min-survival",
+        value_type=float,
+        min_value=0.0,
+        max_value=1.0,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        help="explicit cumulative survival cutoff in (0, 1] for --tailskip on (defaults to 0.15 when omitted)",
     )
     resident_max_concurrency: int | None = param(
         None,
@@ -464,6 +517,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.tailskip != "off" or self.tailskip_min_survival is not None:
+            _validate_tailskip_settings(
+                self.tailskip,
+                self.tailskip_min_survival,
+                drafting=(self.speculation is not None and self.speculation.draft_tokens >= 1),
+                exc_type=UsageError,
+            )
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --tailskip")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
