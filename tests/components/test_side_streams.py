@@ -386,3 +386,95 @@ def test_side_streams_close_fails_closed_while_in_flight_and_rejects_post_close_
     finally:
         side_streams._EVENTS.pop(h1, None)
         side_streams._TASKS.pop(h1, None)
+
+
+
+class _SideStreamAotForward:
+    def __init__(self, task, anchor_t, x_t, y_t):
+        self.task = task
+        self.anchor = anchor_t
+        self.x = x_t
+        self.y = y_t
+
+    def __call__(self):
+        self.task.launch(self.anchor, (self.x,), (self.y,))
+        self.task.join(self.anchor, (self.x,), (self.y,))
+        return self.y
+
+
+def test_side_streams_compile_skips_tasks_and_run_guards_while_failing_closed(monkeypatch):
+    """During torch.compile, _require_open checks only _closed so unbacked handles and _Unavailable run compile cleanly."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.forward_metadata import _Unavailable
+    from hyperflare_recipes.components import side_streams
+
+    def _make_detached_task(handle, run, *, closed: bool = False):
+        task = side_streams.Task.__new__(side_streams.Task)
+        task.handle = handle
+        task.run = run
+        task.purpose = "compile-guard-test"
+        task.low_priority = False
+        task.high_priority = False
+        task.stream_handle = 0
+        task._closed = closed
+        return task
+
+    # 1. Under FakeTensorMode + is_compiling() == True, an unbacked SymInt handle not in _TASKS
+    #    and a non-callable _Unavailable run sentinel succeed for launch/join/wait_on while
+    #    _closed=True still fails closed.
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_handle = shape_env.create_unbacked_symint()
+        anchor = torch.empty((1,), dtype=torch.bfloat16)
+        x = torch.empty((4,), dtype=torch.bfloat16)
+        y = torch.empty((4,), dtype=torch.bfloat16)
+        cuda_dep = torch.empty((1,), dtype=torch.bfloat16, device="cuda")
+        cuda_out = torch.empty((4,), dtype=torch.bfloat16, device="cuda")
+
+        open_task = _make_detached_task(sym_handle, _Unavailable("compile-worker closure"), closed=False)
+        closed_task = _make_detached_task(sym_handle, _Unavailable("compile-worker closure"), closed=True)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.compiler, "is_compiling", lambda: True)
+            assert open_task.launch(anchor, (x,), (y,)) == (y,)
+            assert open_task.join(anchor, (x,), (y,)) == (y,)
+            assert open_task.wait_on(0, cuda_dep, (cuda_out,)) == (cuda_out,)
+            for call in (
+                lambda: closed_task.launch(anchor, (x,), (y,)),
+                lambda: closed_task.join(anchor, (x,), (y,)),
+                lambda: closed_task.wait_on(0, cuda_dep, (cuda_out,)),
+            ):
+                with pytest.raises(RuntimeError, match="is closed"):
+                    call()
+
+    # 2. Real Ignition aot_forward (unbacked_sources + _Unavailable closure) compiles without
+    #    specializing task.handle or emitting a _Unavailable type guard on task.run, while
+    #    still guarding task._closed.
+    anchor_cpu = torch.zeros((1,), dtype=torch.bfloat16)
+    x_cpu = torch.zeros((4,), dtype=torch.bfloat16)
+    y_cpu = torch.zeros((4,), dtype=torch.bfloat16)
+    compile_task = _make_detached_task(101, _Unavailable("compile-worker closure"), closed=False)
+    live_open_task = _make_detached_task(202, lambda inputs, outputs: None, closed=False)
+    live_closed_task = _make_detached_task(202, lambda inputs, outputs: None, closed=True)
+    compiled = aot_forward(_SideStreamAotForward(compile_task, anchor_cpu, x_cpu, y_cpu))
+    assert compiled.guard_check(_SideStreamAotForward(live_open_task, anchor_cpu, x_cpu, y_cpu))
+    assert not compiled.guard_check(_SideStreamAotForward(live_closed_task, anchor_cpu, x_cpu, y_cpu))
+
+    # 3. Eager execution (is_compiling() == False) still fails closed if handle not in _TASKS or run is None.
+    unregistered_handle = next(side_streams._HANDLES)
+    unregistered_task = _make_detached_task(unregistered_handle, lambda inputs, outputs: None, closed=False)
+    null_run_handle = next(side_streams._HANDLES)
+    null_run_task = _make_detached_task(null_run_handle, None, closed=False)
+    side_streams._TASKS[null_run_handle] = null_run_task
+    try:
+        for task in (unregistered_task, null_run_task):
+            with pytest.raises(RuntimeError, match="is closed"):
+                task.launch(anchor_cpu, (x_cpu,), (y_cpu,))
+            with pytest.raises(RuntimeError, match="is closed"):
+                task.join(anchor_cpu, (x_cpu,), (y_cpu,))
+            with pytest.raises(RuntimeError, match="is closed"):
+                task.wait_on(0, anchor_cpu, (y_cpu,))
+    finally:
+        side_streams._TASKS.pop(null_run_handle, None)
