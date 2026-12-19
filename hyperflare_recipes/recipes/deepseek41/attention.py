@@ -3422,7 +3422,8 @@ class PreparedAttention:
             )
         )
         mg_q_angles = bool(
-            mla_mode == "extend"
+            not self.fused_mxfp8_wo
+            and mla_mode == "extend"
             and query_buf.shape[1] == 64
             and self.angles is not None
             and supports_prefill_mg_q_angles()
