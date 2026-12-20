@@ -809,17 +809,28 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
-    # Forward namespace & exclusion keys cleanly use cute_megakernel + steering (zero brrr!).
-    assert FORWARD_NAMESPACE_KEYS == ("cute_megakernel", "steering")
+    # Forward namespace & exclusion keys cleanly isolate cute_megakernel, steering, and tailskip.
+    assert FORWARD_NAMESPACE_KEYS == ("cute_megakernel", "steering", "tailskip")
     stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
     ns = build_forward_namespace(stub_weights, pol)
     assert "cute_megakernel" in ns and "brrr" not in ns
-    assert forward_namespace_exclude_for("vision", weights=stub_weights) == ("cute_megakernel", "steering")
+    assert forward_namespace_exclude_for("vision", weights=stub_weights) == (
+        "cute_megakernel",
+        "steering",
+        "tailskip",
+    )
     assert forward_namespace_exclude_for("prefill", encoder_only=True, weights=stub_weights) == (
         "cute_megakernel",
         "steering",
+        "tailskip",
     )
-    assert forward_namespace_exclude_for("decode", weights=stub_weights, uses_cute_megakernel=True) == ()
+    assert forward_namespace_exclude_for("decode", weights=stub_weights, uses_cute_megakernel=True) == ("tailskip",)
+    assert (
+        forward_namespace_exclude_for(
+            "speculative", weights=stub_weights, uses_cute_megakernel=True, uses_tailskip_allocator=True
+        )
+        == ()
+    )
 
 
 # ---------------------------------------------------------------------------

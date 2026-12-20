@@ -687,3 +687,15 @@
     `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
     `flashinfer@main`, and close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+
+[ ] Complete remaining `B=1`-scoped `--tailskip {auto,on}` serving
+    qualification with the matching Helios `-1.0` economic-cut reader
+    (DeepSeek-V4.1-Flash-1214 TP4 on GB10/SM121 closed RoCE ring at 16,384
+    prefill chunk and discrete SM120 TP4 workstation A/B are qualified).
+    Remaining open checks: DeepSeek-V4.1-Flash-1017, GB10/SM121 at 8,192
+    prefill chunk, tight SM120 PCIe `TP3` unmap/restore, multi-GPU SM103
+    (reference SM103 TP1 explicitly rejects `--tailskip`), DFly2, switched
+    RoCE / open chain / PCIe DMA, tiered offload, and non-DeepSeek packed
+    speculative recipes (MiniMax and Parallax OFF non-regression). Close once
+    the remaining targets pass exported-core serving parity and isolated
+    `B=1` + `C=2/4/8` non-regression A/B checks with per-rank `VmSwap`/RSS.
