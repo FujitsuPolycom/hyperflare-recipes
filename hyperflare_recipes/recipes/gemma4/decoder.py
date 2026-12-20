@@ -17,6 +17,7 @@ from hyperflare_recipes.components.window_attention import commit_circular_kv
 from .attention import PreparedAttention, attention_descales, cache_bindings, declaration_tensor, prepare_projection, rms_norm
 from ignition.preparation.persistent import persistent_copy
 from .moe import PreparedMoE
+from .ple import PreparedGemma4PLERead
 
 
 def softcap_logits(logits: torch.Tensor, softcap: float | None) -> None:
@@ -256,6 +257,7 @@ class PreparedDecoder:
     sample: bool = True
     mode: str = "prefill"
     audio_state = None
+    ple_reader = None
     ple_pad_token_id: int = 0
 
     def __init__(
@@ -275,6 +277,7 @@ class PreparedDecoder:
         vocabulary_runtime=None,
         scoring=None,
         audio_state=None,
+        ple_table=None,
         sample: bool = True,
     ):
         if not sample and mode != "prefill":
@@ -307,6 +310,7 @@ class PreparedDecoder:
         self.embed_scale = persistent_copy(torch.tensor(config.hidden**0.5, dtype=torch.bfloat16, device=device))
 
         self.ple_embedding = None
+        self.ple_reader = None
         self.ple_pad_token_id = 0
         if weights.ple is not None:
             raw_pad = config.text.get("pad_token_id")
@@ -317,17 +321,32 @@ class PreparedDecoder:
                 )
             self.ple_pad_token_id = pad_token_id
             total_ple = config.num_layers * config.ple_dim
-            self.ple_token_ids = torch.zeros_like(metadata.token_ids)
-            self.ple_tok_raw = declaration_tensor(examples, "target.ple_embedding", (tokens, total_ple), torch.bfloat16, device)
             self.ple_proj_raw = declaration_tensor(examples, "target.ple_projection", (tokens, total_ple), torch.bfloat16, device)
-            self.ple_embedding = PreparedEmbedding(
-                weights.ple.embedding,
-                self.ple_token_ids,
-                self.ple_tok_raw,
-                num_rows=metadata.live_counts[:1],
-                session=session,
-                name=name + ".ple_embedding",
-            )
+            if ple_table is not None:
+                self.ple_token_ids = self.ple_tok_raw = None
+                self.ple_reader = PreparedGemma4PLERead(
+                    ple_table,
+                    tokens,
+                    device=device,
+                    session=session,
+                    name=name + ".ple",
+                    coordinator=coordinator,
+                )
+            else:
+                if weights.ple.embedding is None:
+                    raise ValueError(
+                        "Gemma 4 PLE requires either a GPU embedding tensor or an offloaded Gemma4PLETable"
+                    )
+                self.ple_token_ids = torch.zeros_like(metadata.token_ids)
+                self.ple_tok_raw = declaration_tensor(examples, "target.ple_embedding", (tokens, total_ple), torch.bfloat16, device)
+                self.ple_embedding = PreparedEmbedding(
+                    weights.ple.embedding,
+                    self.ple_token_ids,
+                    self.ple_tok_raw,
+                    num_rows=metadata.live_counts[:1],
+                    session=session,
+                    name=name + ".ple_embedding",
+                )
             self.ple_model_proj = prepare_projection(
                 scratch.activations,
                 weights.ple.projection,
@@ -336,7 +355,8 @@ class PreparedDecoder:
                 name=name + ".ple_model_proj",
                 workspace=workspace,
             )
-            self.ple_embed_scale = persistent_copy(torch.tensor(config.ple_dim**0.5, dtype=torch.bfloat16, device=device))
+            ple_scale = (config.ple_dim**0.5) * (1.0 if ple_table is None else ple_table.scale_multiplier)
+            self.ple_embed_scale = persistent_copy(torch.tensor(ple_scale, dtype=torch.bfloat16, device=device))
             self.ple_input_scale = persistent_copy(torch.tensor(config.hidden**-0.5, dtype=torch.bfloat16, device=device))
             self.ple_combine_scale = persistent_copy(torch.tensor(math.sqrt(2.0) ** -1, dtype=torch.bfloat16, device=device))
 
@@ -400,6 +420,9 @@ class PreparedDecoder:
         if self.ple_embedding is not None:
             self.ple_embedding.functional(session=session, dynamic_inputs=True)
             self.ple_model_proj.functional(session=session)
+        elif self.ple_reader is not None:
+            self.ple_reader.functional(session=session)
+            self.ple_model_proj.functional(session=session)
         self.metadata = self.cache_metadata = None
         self.ple_token_ids = self.ple_tok_raw = self.ple_proj_raw = None
 
@@ -437,7 +460,24 @@ class PreparedDecoder:
             hidden.copy_(torch.where(audio_mask[:, None], self.audio_state.arena[slot, indices], hidden))
 
         ple_inputs = None
-        if self.ple_embedding is not None:
+        if self.ple_reader is not None:
+            positions_idx = torch.arange(tokens, device=m.token_ids.device, dtype=torch.int32)
+            active = (positions_idx < m.live_counts[0]) & (m.positions >= 0)
+            valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
+            if audio_mask is not None:
+                valid_ple = valid_ple & ~audio_mask
+            safe_ple = torch.where(valid_ple, m.token_ids, self.ple_pad_token_id)
+            ple_ids = torch.where(active, safe_ple, -1).to(torch.int64)
+            self.ple_reader.publish(ple_ids)
+            ple_proj = (self.ple_model_proj(hidden) * self.ple_input_scale).view(
+                tokens, self.config.num_layers, self.config.ple_dim
+            )
+            ple_proj = rms_norm(ple_proj, self.weights.ple.norm, self.eps)
+            ple_tok = (self.ple_reader.wait_and_read(ple_proj) * self.ple_embed_scale).view(
+                tokens, self.config.num_layers, self.config.ple_dim
+            )
+            ple_inputs = (ple_proj + ple_tok) * self.ple_combine_scale
+        elif self.ple_embedding is not None:
             valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
             if audio_mask is not None:
                 valid_ple = valid_ple & ~audio_mask

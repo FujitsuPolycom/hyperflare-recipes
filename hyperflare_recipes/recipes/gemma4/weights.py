@@ -92,7 +92,7 @@ class NVFP4ExpertsWeight:
 @weight_container(('embedding', 'projection', 'norm'))
 @dataclass(frozen=True)
 class PLEWeights:
-    embedding: torch.Tensor
+    embedding: torch.Tensor | None
     projection: object
     norm: torch.Tensor
 
@@ -208,7 +208,17 @@ class ModelWeights:
     audio: Gemma4AudioWeights | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None, language_model_only: bool = False):
+    def load(
+        cls,
+        manifest,
+        device,
+        *,
+        shard: TensorParallelShard = TensorParallelShard(0, 1),
+        progress=None,
+        draft_checkpoint=None,
+        language_model_only: bool = False,
+        offload_ple: bool = False,
+    ):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
@@ -216,7 +226,14 @@ class ModelWeights:
         prefix = config.text_prefix
         v0, v1, local_vocab = config.vocabulary_partition(shard)
         before = allocated_tensor_bytes(device)
-        with Gemma4WeightLoader(manifest, device, config=config, shard=shard, progress=progress) as loader:
+        with Gemma4WeightLoader(
+            manifest,
+            device,
+            config=config,
+            shard=shard,
+            progress=progress,
+            offload_ple=offload_ple,
+        ) as loader:
             embedding, norm = loader.load_tensors((f"{prefix}.embed_tokens.weight", f"{prefix}.norm.weight"))
             if embedding.dtype != torch.bfloat16 or embedding.shape != (config.vocabulary, config.hidden):
                 raise ValueError("Gemma 4 requires a BF16 embedding matching the configured vocabulary and hidden_size")
@@ -231,7 +248,7 @@ class ModelWeights:
                 record_numeric_tensor(head)
             if _linear_shape(head) != (local_vocab, config.hidden):
                 raise ValueError("Gemma 4 vocabulary projection shape differs from the model")
-            ple = loader.load_ple() if config.ple_dim > 0 else None
+            ple = loader.load_ple(offload_ple=offload_ple) if config.ple_dim > 0 else None
             layers = tuple(loader.load_layer(index) for index in range(config.num_layers))
         audio = (
             None
@@ -258,10 +275,20 @@ class ModelWeights:
 
 
 class Gemma4WeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, config: ModelConfig, shard: TensorParallelShard, progress=None):
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        config: ModelConfig,
+        shard: TensorParallelShard,
+        progress=None,
+        offload_ple: bool = False,
+    ):
         self.config = config
         self.shard = shard
         self.quantization = config.quantization
+        self.offload_ple = offload_ple
         prefixes = [config.text_prefix + "."]
         if any(name.startswith("lm_head.") for name in manifest.tensors):
             prefixes.append("lm_head.")
@@ -269,10 +296,12 @@ class Gemma4WeightLoader(DirectWeightLoader):
 
     def _selected_names(self):
         prefix = self.config.text_prefix + "."
+        ple_prefix = f"{prefix}embed_tokens_per_layer."
         return {
             name
             for name in super()._selected_names()
-            if name.startswith(prefix) or name.startswith("lm_head.")
+            if (name.startswith(prefix) or name.startswith("lm_head."))
+            and not (self.offload_ple and name.startswith(ple_prefix))
         }
 
     def _load_fp8_channel_linear(self, prefix: str, *, rows=None, columns=None) -> torch.Tensor:
@@ -361,46 +390,50 @@ class Gemma4WeightLoader(DirectWeightLoader):
             raise ValueError(f"{name}: expected projection shape {expected_shape}, got {_linear_shape(weight)}")
         return weight
 
-    def load_ple(self) -> PLEWeights:
+    def load_ple(self, *, offload_ple: bool = False) -> PLEWeights:
         c = self.config
         prefix = c.text_prefix
         total_ple = c.num_layers * c.ple_dim
         ple_embed_name = f"{prefix}.embed_tokens_per_layer"
-        ple_spec = c.quantization.get(ple_embed_name)
-        if ple_spec is not None and ple_spec["quant_algo"] == "INT8_PACK_CHANNEL":
-            packed_source = self._sources[f"{ple_embed_name}.weight_packed"]
-            scale_source = self._sources[f"{ple_embed_name}.weight_scale"]
-            if (
-                packed_source.ndim != 2
-                or packed_source.dtype != torch.int32
-                or packed_source.shape != (c.ple_vocabulary, total_ple // 4)
-            ):
-                raise ValueError(f"{ple_embed_name}: INT8_PACK_CHANNEL weight_packed shape or dtype mismatch")
-            if (
-                scale_source.ndim != 2
-                or scale_source.shape != (c.ple_vocabulary, 1)
-                or scale_source.dtype not in (torch.bfloat16, torch.float32)
-            ):
-                raise ValueError(f"{ple_embed_name}: INT8_PACK_CHANNEL weight_scale shape or dtype mismatch")
-            raw_packed = torch.empty(packed_source.shape, dtype=packed_source.dtype, device=self.device)
-            raw_scale = torch.empty(scale_source.shape, dtype=scale_source.dtype, device=self.device)
-            norm = self._queue_tensor(f"{prefix}.per_layer_projection_norm.weight")
-            self._copy(raw_packed, packed_source)
-            self._copy(raw_scale, scale_source)
-            self._session.flush()
-            embedding = persistent_empty((c.ple_vocabulary, total_ple), dtype=torch.bfloat16, device=self.device)
-            embedding.copy_(raw_packed.view(torch.uint8))
-            del raw_packed
-            embedding.sub_(128.0).mul_(raw_scale.to(torch.bfloat16))
-            del raw_scale
-            record_numeric_tensor(embedding)
+        if offload_ple:
+            norm = self.load_tensor(f"{prefix}.per_layer_projection_norm.weight")
+            embedding = None
         else:
-            embedding, norm = self.load_tensors((
-                f"{ple_embed_name}.weight",
-                f"{prefix}.per_layer_projection_norm.weight",
-            ))
-        if embedding.dtype != torch.bfloat16 or embedding.shape != (c.ple_vocabulary, total_ple):
-            raise ValueError("Gemma 4 per-layer token embedding shape or dtype differs from configuration")
+            ple_spec = c.quantization.get(ple_embed_name)
+            if ple_spec is not None and ple_spec["quant_algo"] == "INT8_PACK_CHANNEL":
+                packed_source = self._sources[f"{ple_embed_name}.weight_packed"]
+                scale_source = self._sources[f"{ple_embed_name}.weight_scale"]
+                if (
+                    packed_source.ndim != 2
+                    or packed_source.dtype != torch.int32
+                    or packed_source.shape != (c.ple_vocabulary, total_ple // 4)
+                ):
+                    raise ValueError(f"{ple_embed_name}: INT8_PACK_CHANNEL weight_packed shape or dtype mismatch")
+                if (
+                    scale_source.ndim != 2
+                    or scale_source.shape != (c.ple_vocabulary, 1)
+                    or scale_source.dtype not in (torch.bfloat16, torch.float32)
+                ):
+                    raise ValueError(f"{ple_embed_name}: INT8_PACK_CHANNEL weight_scale shape or dtype mismatch")
+                raw_packed = torch.empty(packed_source.shape, dtype=packed_source.dtype, device=self.device)
+                raw_scale = torch.empty(scale_source.shape, dtype=scale_source.dtype, device=self.device)
+                norm = self._queue_tensor(f"{prefix}.per_layer_projection_norm.weight")
+                self._copy(raw_packed, packed_source)
+                self._copy(raw_scale, scale_source)
+                self._session.flush()
+                embedding = persistent_empty((c.ple_vocabulary, total_ple), dtype=torch.bfloat16, device=self.device)
+                embedding.copy_(raw_packed.view(torch.uint8))
+                del raw_packed
+                embedding.sub_(128.0).mul_(raw_scale.to(torch.bfloat16))
+                del raw_scale
+                record_numeric_tensor(embedding)
+            else:
+                embedding, norm = self.load_tensors((
+                    f"{ple_embed_name}.weight",
+                    f"{prefix}.per_layer_projection_norm.weight",
+                ))
+            if embedding.dtype != torch.bfloat16 or embedding.shape != (c.ple_vocabulary, total_ple):
+                raise ValueError("Gemma 4 per-layer token embedding shape or dtype differs from configuration")
         if norm.shape != (c.ple_dim,):
             raise ValueError("Gemma 4 per_layer_projection_norm shape differs from configuration")
         projection = self._checked_linear(f"{prefix}.per_layer_model_projection", (total_ple, c.hidden))
