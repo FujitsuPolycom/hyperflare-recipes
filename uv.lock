@@ -406,7 +406,7 @@ source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirector
 [[package]]
 name = "flashinfer-python"
 version = "0.7.3"
-source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#572aeb6d07efe4b140bc57058c416fa776778574" }
+source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#eb5e8e570b03e42bcec92863664f03d642bf81f1" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "click" },
