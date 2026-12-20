@@ -44,20 +44,29 @@ _E2B_AUDIO_WEIGHT_BYTES = 614_368_768
 _E2B_AUDIO_SLOT_BYTES = 750 * 1536 * 2
 _E4B_AUDIO_WEIGHT_BYTES = 617_514_496
 _E4B_AUDIO_SLOT_BYTES = 750 * 2560 * 2
+_E2B_PLE_WEIGHT_BYTES = 262_144 * 35 * 256 * 2
+_E4B_PLE_WEIGHT_BYTES = 262_144 * 42 * 256 * 2
 
 
 @dataclass(frozen=True)
 class Gemma4Checkpoint(Checkpoint):
-    """Gemma 4 checkpoint carrying explicit per-rank audio weight and feature-arena byte budgets."""
+    """Gemma 4 checkpoint carrying explicit per-rank audio and PLE byte budgets."""
 
     audio_weight_bytes: int = 0
     audio_slot_bytes: int = 0
+    ple_weight_bytes: int = 0
 
 
 def _audio_bytes(checkpoint: Checkpoint | None) -> tuple[int, int]:
     if isinstance(checkpoint, Gemma4Checkpoint):
         return (checkpoint.audio_weight_bytes, checkpoint.audio_slot_bytes)
     return (0, 0)
+
+
+def _ple_bytes(checkpoint: Checkpoint | None) -> int:
+    if isinstance(checkpoint, Gemma4Checkpoint):
+        return checkpoint.ple_weight_bytes
+    return 0
 _GRAPH_BYTES = 4 << 30
 
 
@@ -126,6 +135,15 @@ class Gemma4Parameters(RecipeParameters):
         help="prepare no audio encoder and reject audio inputs; its weights and feature arena become KV pages",
         status_label=lambda v: "language model only" if v else None,
     )
+    offload_ple: bool = param(
+        False,
+        flag="--offload-ple",
+        group="advanced options",
+        enabled_fn=lambda _group, ctx: ctx.checkpoint is None or _ple_bytes(ctx.checkpoint) > 0,
+        scope=ParameterScope.COMBINE,
+        help="offload per-layer token embeddings to Helios RAM/disk tables instead of GPU VRAM",
+        status_label=lambda v: "offload PLE" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -139,12 +157,23 @@ class Gemma4Parameters(RecipeParameters):
             and _audio_bytes(context.checkpoint) == (0, 0)
         ):
             raise UsageError(f"--language-model-only: {context.alias} prepares no separable audio encoder")
+        if (
+            self.offload_ple
+            and context.checkpoint is not None
+            and _ple_bytes(context.checkpoint) == 0
+        ):
+            raise UsageError(f"--offload-ple: {context.alias} prepares no per-layer token embeddings")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if not self.language_model_only:
             audio_weight_bytes, _ = _audio_bytes(context.checkpoint)
             weights_bytes += audio_weight_bytes
+        if self.offload_ple:
+            ple_bytes = _ple_bytes(context.checkpoint)
+            if ple_bytes:
+                world_size = max(1, getattr(context, "world_size", 1) or 1)
+                weights_bytes = max(0, weights_bytes - ple_bytes // world_size)
         return weights_bytes
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
@@ -164,6 +193,12 @@ class Gemma4Parameters(RecipeParameters):
             and attempt(replace(self, language_model_only=True)) is not None
         ):
             options.append("--language-model-only")
+        if (
+            not self.offload_ple
+            and _ple_bytes(context.checkpoint) > 0
+            and attempt(replace(self, offload_ple=True)) is not None
+        ):
+            options.append("--offload-ple")
         return options
 
 
@@ -252,7 +287,7 @@ def usage(prepared):
 
 
 def inspect_replacement(metadata, replacement):
-    """Validate custom modeling overrides and derive per-rank audio byte budgets from ``config.json``."""
+    """Validate custom modeling overrides and derive per-rank audio and PLE byte budgets from ``config.json``."""
     from .config import (
         AUDIO_MAX_TOKENS,
         AudioConfig,
@@ -270,10 +305,22 @@ def inspect_replacement(metadata, replacement):
     else:
         weight_bytes = 0
         slot_bytes = 0
-    if _audio_bytes(replacement) == (weight_bytes, slot_bytes):
+    text = raw.get("text_config", raw)
+    ple_dim = int(text.get("hidden_size_per_layer_input", 0) or 0)
+    if ple_dim > 0:
+        ple_vocab = int(text.get("vocab_size_per_layer_input") or text["vocab_size"])
+        ple_weight_bytes = ple_vocab * int(text["num_hidden_layers"]) * ple_dim * 2
+    else:
+        ple_weight_bytes = 0
+    if _audio_bytes(replacement) == (weight_bytes, slot_bytes) and _ple_bytes(replacement) == ple_weight_bytes:
         return None
     values = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
-    return Gemma4Checkpoint(**values, audio_weight_bytes=weight_bytes, audio_slot_bytes=slot_bytes)
+    return Gemma4Checkpoint(
+        **values,
+        audio_weight_bytes=weight_bytes,
+        audio_slot_bytes=slot_bytes,
+        ple_weight_bytes=ple_weight_bytes,
+    )
 
 
 RECIPE = Recipe(
@@ -305,6 +352,7 @@ RECIPE = Recipe(
             plain_ranks=_E2B_RANKS,
             audio_weight_bytes=_E2B_AUDIO_WEIGHT_BYTES,
             audio_slot_bytes=_E2B_AUDIO_SLOT_BYTES,
+            ple_weight_bytes=_E2B_PLE_WEIGHT_BYTES,
         ),
         Gemma4Checkpoint(
             alias="gemma-4-e4b",
@@ -318,6 +366,7 @@ RECIPE = Recipe(
             plain_ranks=_E4B_RANKS,
             audio_weight_bytes=_E4B_AUDIO_WEIGHT_BYTES,
             audio_slot_bytes=_E4B_AUDIO_SLOT_BYTES,
+            ple_weight_bytes=_E4B_PLE_WEIGHT_BYTES,
         ),
         Checkpoint(
             alias="gemma-4-12b",
@@ -364,6 +413,7 @@ RECIPE = Recipe(
             plain_ranks=_E4B_RANKS,
             audio_weight_bytes=_E4B_AUDIO_WEIGHT_BYTES,
             audio_slot_bytes=_E4B_AUDIO_SLOT_BYTES,
+            ple_weight_bytes=_E4B_PLE_WEIGHT_BYTES,
         ),
         Checkpoint(
             alias="gemma-4-12b-nvfp4",

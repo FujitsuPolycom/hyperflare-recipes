@@ -78,6 +78,7 @@ def prepare(
     mtp: bool = False,
     audio_config=None,
     audio_slots: int = 0,
+    embedding_tables=(),
 ):
     kinds = {s.kind for s in signatures.values()}
     audio_enabled = audio_config is not None and audio_slots > 0
@@ -133,7 +134,14 @@ def prepare(
             dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0),
             *regions,
         ],
-        graphs=c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor),
+        graphs=c.graph_contracts(
+            signatures,
+            inputs,
+            continuation=continuation,
+            pending=pending,
+            cursor=cursor,
+            embedding_tables=embedding_tables,
+        ),
         audio=audio_contract,
         frontend=frontend_contract(audio_config=audio_config if audio_enabled else None),
     )

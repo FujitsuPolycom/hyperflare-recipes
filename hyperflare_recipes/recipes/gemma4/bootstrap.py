@@ -89,6 +89,7 @@ from .frontend import audio_frontend_settings, chat_template_asset
 from .config import AUDIO_FRAME_CAPACITIES, AUDIO_MAX_TOKENS, PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
+from .ple import Gemma4PLETable
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
 from .weights import ModelWeights
@@ -123,6 +124,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def language_model_only(self) -> bool:
         return self.parameters.language_model_only
+
+    @property
+    def offload_ple(self) -> bool:
+        return self.parameters.offload_ple
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -394,7 +399,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             progress=progress,
             draft_checkpoint=draft_checkpoint,
             language_model_only=config.language_model_only,
+            offload_ple=config.offload_ple,
         )
+    if config.offload_ple and weights.ple is None:
+        raise ValueError("--offload-ple requires a Gemma 4 checkpoint with per-layer token embeddings")
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -487,6 +495,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             }
         if config.kv_cache_dtype != "fp8":
             identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
+        if config.offload_ple:
+            identity_payload["offload_ple"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
@@ -527,6 +537,20 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 hidden=weights.config.hidden,
                 audio_slots=audio_slots,
             )
+        ple_table = None
+        if config.offload_ple and weights.ple is not None:
+            ple_max_tokens = max(tokens, config.packed_prefill_max_tokens)
+            ple_table = Gemma4PLETable.allocate(
+                manifest,
+                weights.config,
+                ple_max_tokens,
+                device,
+                frame=frame,
+                sequence=sequence,
+                host_allocator=None if core_storage is None else core_storage.host_allocate,
+                readiness_runtime=collective,
+                materialize_source=(rank == 0) or (core_storage is None),
+            )
         buffers = dict(
             inputs.buffers(),
             **commands.buffers(),
@@ -539,6 +563,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             submission_sequence=sequence,
             **completion.buffers(),
             **({} if audio_state is None else {**audio_inputs.buffers(), **audio_prefill.buffers()}),
+            **({} if ple_table is None else ple_table.buffers()),
         )
         speculation = None
         if drafting:
@@ -554,6 +579,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 completion=completion,
                 frame=frame,
                 sequence=sequence,
+                ple_table=ple_table,
                 rng=SpeculativeRngState.allocate(device, capacity=slots),
                 offset=torch.zeros(slots, dtype=torch.int64, device=device),
                 generation=torch.zeros(slots, dtype=torch.int64, device=device),
@@ -625,6 +651,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
                             audio_state=prefill_audio,
+                            ple_table=ple_table,
                             runtime=_graph_all_reduce_runtime(kind=mode, tokens=capacity, collective=collective, prefill_collective=prefill_collective),
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
@@ -692,6 +719,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="prefill",
                     scoring=None,
+                    ple_table=ple_table,
                     runtime=_graph_all_reduce_runtime(kind="packed_prefill", tokens=packed_tokens, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
@@ -768,6 +796,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="extend",
                     scoring=None,
+                    ple_table=ple_table,
                     runtime=_graph_all_reduce_runtime(kind="mixed", tokens=mixed_tokens, width=1, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
@@ -975,6 +1004,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             mtp=drafting,
             audio_config=audio_config,
             audio_slots=audio_slots,
+            embedding_tables=(0,) if ple_table is not None else (),
         ),
     )
     if drafting:
@@ -991,8 +1021,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         world_size=shard.world_size,
         device=device_id,
         weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0,
-        offloaded_bytes=0,
+        mapped_host_bytes=0 if ple_table is None else ple_table.mapped_host_bytes,
+        offloaded_bytes=0 if ple_table is None else ple_table.offloaded_bytes,
         continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
@@ -1022,7 +1052,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         memory.update(scoring.memory_report())
     seen_ids = set()
     close_resources = []
-    for res in (scoring, prefill_collective, vocabulary_collective, collective):
+    for res in (scoring, prefill_collective, vocabulary_collective, collective, ple_table):
         if res is not None and id(res) not in seen_ids:
             seen_ids.add(id(res))
             close_resources.append(res)
@@ -1038,9 +1068,15 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         server_config=server_config,
         memory_report=memory,
         close_resources=tuple(close_resources),
+        export_events={} if ple_table is None else ple_table.events(),
+        core_data=ple_table if (ple_table is not None and rank == 0) else None,
         export_zero_ranges=(
             *(() if scoring is None else scoring.zero_ranges()),
-            *storage_ranges([arena.tensor, *(() if audio_state is None else (audio_state.arena,))]),
+            *storage_ranges([
+                arena.tensor,
+                *(() if audio_state is None else (audio_state.arena,)),
+                *(() if ple_table is None else (ple_table.weights, ple_table.hashes)),
+            ]),
             *completion.zero_ranges(),
         ),
         resources=(
@@ -1066,6 +1102,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             audio_inputs,
             audio_prefill,
             audio_owners,
+            ple_table,
         ),
     )
 
