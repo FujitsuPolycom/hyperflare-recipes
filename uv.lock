@@ -401,7 +401,7 @@ wheels = [
 [[package]]
 name = "flare-heliopause"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#6d336de60246c0ec262083c249ea340d1891505b" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#21b6e4b6e5e1defe5209631c7ce0748d4df79a97" }
 
 [[package]]
 name = "flashinfer-python"
@@ -561,7 +561,7 @@ wheels = [
 [[package]]
 name = "ignition"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#6d336de60246c0ec262083c249ea340d1891505b" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#21b6e4b6e5e1defe5209631c7ce0748d4df79a97" }
 
 [package.optional-dependencies]
 prepare = [
