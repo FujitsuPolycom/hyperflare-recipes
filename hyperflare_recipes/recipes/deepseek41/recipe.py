@@ -40,6 +40,7 @@ from .config import DFLY2_ALLOW_PATTERNS, DFLY2_DRAFT_DIRECTORY, DFLY2_REPOSITOR
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
+    VISION_TOWER_BYTES,
     dcp_page_tokens,
     is_dcp_roce_topology,
     is_sm121_topology,
@@ -603,6 +604,11 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        offload_vision = bool(self.vision is not None and getattr(self.vision, "offload_encoder", False))
+        if self.vision is not None and self.vision.language_model_only and offload_vision:
+            raise UsageError("--language-model-only and --offload-vision cannot both be enabled")
+        if offload_vision and context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+            raise UsageError("reference SM103 preparation does not support --offload-vision")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -785,6 +791,7 @@ class DeepSeek41Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        vision_omitted = bool(self.vision is not None and getattr(self.vision, "offload_encoder", False))
         shared_extents_active = (
             self.tiered_moe_offload.uses_shared_extents
             and self._supports_shared_extents_gpus(context)
@@ -809,6 +816,8 @@ class DeepSeek41Parameters(RecipeParameters):
             weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if vision_omitted:
+            weights_bytes = max(0, weights_bytes - VISION_TOWER_BYTES)
         exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
         if exl3_estimate is not None and context.world_size is not None:
             is_dfly2 = self.speculation is not None and self.speculation.method == "dfly2"
@@ -834,7 +843,7 @@ class DeepSeek41Parameters(RecipeParameters):
                     include_confidence_head=bool(
                         include_dspark and self.speculation is not None and self.speculation.draft_tokens > 0
                     ),
-                    include_vision=True,
+                    include_vision=not vision_omitted,
                 )
             except ValueError as exc:
                 raise UsageError(str(exc)) from exc
@@ -844,7 +853,10 @@ class DeepSeek41Parameters(RecipeParameters):
                 weights_bytes += -(-dfly2_draft // context.world_size)
         policy = self.resolve_policy(context) if context.world_size is not None else None
         if exl3_estimate is None and policy is not None and policy.memory.host_offload_bytes:
-            weights_bytes = max(0, weights_bytes - policy.memory.host_offload_bytes)
+            host_offload = policy.memory.host_offload_bytes
+            if vision_omitted and (policy.memory.vision_host or policy.memory.vision_stage):
+                host_offload = max(0, host_offload - VISION_TOWER_BYTES)
+            weights_bytes = max(0, weights_bytes - host_offload)
         if self.row_shard_attention and context.world_size is not None:
             replicated = replicated_attention_bytes(
                 context.world_size,
@@ -887,12 +899,22 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
+        vision_omitted = bool(self.vision is not None and getattr(self.vision, "offload_encoder", False))
+        if vision_omitted:
+            entries.append(("deepseek41.vision_encoder_omitted", ParameterScope.TARGET_WEIGHT, True))
         policy = self.resolve_policy(context)
-        if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
+        effective_vision_host = policy.memory.vision_host and not vision_omitted
+        if policy.has_non_legacy_target_weight_layout(
+            steering_sidecar_sha256=steering_sha,
+            vision_host=effective_vision_host,
+        ):
             entries.append((
                 "deepseek41.target_weight_layout_fingerprint",
                 ParameterScope.TARGET_WEIGHT,
-                policy.target_weight_layout_fingerprint(steering_sidecar_sha256=steering_sha),
+                policy.target_weight_layout_fingerprint(
+                    steering_sidecar_sha256=steering_sha,
+                    vision_host=effective_vision_host,
+                ),
             ))
         if policy.has_non_legacy_draft_weight_layout():
             entries.append((

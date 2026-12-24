@@ -43,8 +43,16 @@ from ignition.parameters import (
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
 from .contract import prepare as prepare_contract, PATCH_CAPACITIES, INPUT_VOCABULARY
-from hyperflare_recipes.components.deepseek_vision import (PreparedVision, VisionInputs, VisionScratch,
-    PrefillVisionInputs, PreparedVisionGeneration, VisionState)
+from hyperflare_recipes.components.deepseek_vision import (
+    OffloadVisionInputs,
+    PrefillVisionInputs,
+    PreparedVision,
+    PreparedVisionGeneration,
+    PreparedVisionPublish,
+    VisionInputs,
+    VisionScratch,
+    VisionState,
+)
 from hyperflare_recipes.parameters import (
     ExpertScaleCompressionParameters,
     TieredMoeOffloadParameters,
@@ -521,6 +529,10 @@ class PreparationConfig(BasePreparationConfig):
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill
 
+    @property
+    def offload_vision(self) -> bool:
+        return bool(self.parameters.vision and getattr(self.parameters.vision, "offload_encoder", False))
+
     def packed_prefill_shapes_for(self, *, all_reduce_capable: bool | None = None) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
         ar_capable = (
@@ -619,6 +631,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if self.language_model_only and self.offload_vision:
+            raise ValueError("--language-model-only and --offload-vision cannot both be enabled")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -638,6 +652,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.offload_vision:
+                raise ValueError("reference SM103 preparation does not support --offload-vision")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -2911,7 +2927,8 @@ def _prepare_rank_impl(
                                     trellismx_source=tmx_source,
                                     host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                     policy=policy,
-                                    peers=peers)
+                                    peers=peers,
+                                    offload_vision=config.offload_vision)
         if config.is_dfly2:
             from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
             from .config import (
@@ -3411,7 +3428,8 @@ def _prepare_rank_impl(
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
-            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source,
+            vision=has_vision and not config.offload_vision,
         )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
@@ -3419,13 +3437,25 @@ def _prepare_rank_impl(
         )
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = None
         if has_vision:
-            vision_inputs = VisionInputs.allocate(
-                device, patches=max(PATCH_CAPACITIES),
-                host_allocator=(
-                    core_storage.host_allocate
-                    if (policy is not None and policy.memory.vision_host) else None
-                ),
-            )
+            if config.offload_vision:
+                vision_inputs = OffloadVisionInputs.allocate(
+                    device,
+                    max_features=max(PATCH_CAPACITIES) // 9,
+                    hidden=5120,
+                    host_allocator=(
+                        core_storage.host_allocate
+                        if (policy is not None and (policy.memory.vision_host or policy.memory.vision_arena_host))
+                        else None
+                    ),
+                )
+            else:
+                vision_inputs = VisionInputs.allocate(
+                    device, patches=max(PATCH_CAPACITIES),
+                    host_allocator=(
+                        core_storage.host_allocate
+                        if (policy is not None and policy.memory.vision_host) else None
+                    ),
+                )
             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
             arena_shape = (config.image_concurrency, 4096, weights.vision["image_start"].numel())
             if policy is not None and policy.memory.vision_arena_host:
@@ -3539,7 +3569,7 @@ def _prepare_rank_impl(
                            + 4 * len(config.batch_capacities))
              + len(config.speculative_shapes) + len(config.packed_speculative_shapes)
              + (len(config.batch_capacities) if False in modes else 0))
-    count += len(PATCH_CAPACITIES) if vision_state is not None else 0
+    count += (1 if config.offload_vision else len(PATCH_CAPACITIES)) if vision_state is not None else 0
     catalog_bytes = {}
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
@@ -3723,30 +3753,41 @@ def _prepare_rank_impl(
             forward_inputs=forward_inputs,
             host_allocate=core_storage.host_allocate, device=device)
         if vision_state is not None:
-            stage_vision = bool(policy is not None and policy.memory.vision_stage)
-            if stage_vision and not vision_host_parked(weights.vision, core_storage.host_regions):
-                if progress is not None:
-                    progress("policy.memory.vision_stage ignored: vision tower is resident")
-                stage_vision = False
-            use_shared_vision_slab = bool(policy is not None and policy.memory.shared_vision_slab)
-            if deferred_vision_pool is None and split_count > 1 and not use_shared_vision_slab:
-                vision_scratch_pool = core_storage.scratch_pool()
-            # Shared slabs exclude scratch views from the donors for staged weight examples.
-            vision_max = _allocate_vision_scratch(
-                device, deferred_vision_pool or vision_scratch_pool,
-                shared_slab=(use_shared_vision_slab or tight_tp3_resident
-                             or (stage_vision and deferred_vision_pool is not None)),
-            )
-            for capacity in reversed(PATCH_CAPACITIES):
-                name = f"vision{capacity}"
-                vision_storage[capacity] = vision_max.rows(capacity)
-                encoder = PreparedVision(weights.vision, vision_storage[capacity], vision_inputs,
-                    session=session, workspace=arena, name=name,
-                    stage_weights=stage_vision,
-                    kernel_copy=(policy is not None and policy.memory.vision_stage_copy == "kernel"),
-                    examples=examples)
-                add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
-                    "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
+            if config.offload_vision:
+                cap = max(PATCH_CAPACITIES)
+                add(
+                    f"vision{cap}",
+                    PreparedVisionPublish(vision_inputs, vision_state, completion, frame, sequence),
+                    "vision",
+                    1,
+                    cap,
+                    (*vision_inputs.buffers(), "vision_feature_slot"),
+                )
+            else:
+                stage_vision = bool(policy is not None and policy.memory.vision_stage)
+                if stage_vision and not vision_host_parked(weights.vision, core_storage.host_regions):
+                    if progress is not None:
+                        progress("policy.memory.vision_stage ignored: vision tower is resident")
+                    stage_vision = False
+                use_shared_vision_slab = bool(policy is not None and policy.memory.shared_vision_slab)
+                if deferred_vision_pool is None and split_count > 1 and not use_shared_vision_slab:
+                    vision_scratch_pool = core_storage.scratch_pool()
+                # Shared slabs exclude scratch views from the donors for staged weight examples.
+                vision_max = _allocate_vision_scratch(
+                    device, deferred_vision_pool or vision_scratch_pool,
+                    shared_slab=(use_shared_vision_slab or tight_tp3_resident
+                                 or (stage_vision and deferred_vision_pool is not None)),
+                )
+                for capacity in reversed(PATCH_CAPACITIES):
+                    name = f"vision{capacity}"
+                    vision_storage[capacity] = vision_max.rows(capacity)
+                    encoder = PreparedVision(weights.vision, vision_storage[capacity], vision_inputs,
+                        session=session, workspace=arena, name=name,
+                        stage_weights=stage_vision,
+                        kernel_copy=(policy is not None and policy.memory.vision_stage_copy == "kernel"),
+                        examples=examples)
+                    add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
+                        "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
@@ -3977,7 +4018,8 @@ def _prepare_rank_impl(
             page_tokens=page_tokens, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
             steering=has_steering,
-            dcp_degree=config.dcp_degree)}
+            dcp_degree=config.dcp_degree,
+            patch_capacities=(max(PATCH_CAPACITIES),) if config.offload_vision else PATCH_CAPACITIES)}
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
