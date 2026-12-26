@@ -532,10 +532,10 @@
 [ ] Qualify DeepSeek V4.1 --row-shard-prefill and --row-shard-attention on
     SM103, SM121, TP2, TP3, TP6, multi-host RoCE, vision-enabled prefill, and
     scored prefill (--prompt-logprobs), and evaluate equivalent encoder row
-    sharding for deepseek4; only DeepSeek V4.1 text serving at TP4 on
-    single-host SM120 PCIe has been exported and served. Close when each
-    supported configuration exports and passes native serving validation or
-    remains explicitly rejected by planning.
+    sharding for deepseek4; DeepSeek V4.1 text serving at TP4 on single-host
+    SM120 PCIe (including direct-view `wq_b`/`wo_a` aliasing) has been exported
+    and served. Close when each supported configuration exports and passes
+    native serving validation or remains explicitly rejected by planning.
 
 [ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
     serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and
@@ -727,10 +727,13 @@
     and Qwen4-35B exported-core prefill runs on GB10 and SM120/SM103 non-regression
     checks pass.
 
-[ ] Support vision preparation on Gemma 4 `E2B`/`E4B` (16-block 768-dim
-    clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
-    currently export text-only with `--language-model-only`. Close once their
-    vision encoders pass HF parity and multimodal server checks.
+[ ] Complete real-checkpoint Hugging Face encoder parity and exported-core
+    multimodal server qualification for Gemma 4 `E4B` (`gemma-4-e4b` and
+    `gemma-4-e4b-nvfp4`) clipped-linear vision, and implement `12B` unified
+    vision (`gemma4_unified_vision`). On SM120, `gemma-4-e2b` passes
+    real-checkpoint encoder parity, `ignition export`, and live `flare run`
+    multimodal serving. Close once `E4B` and `12B` pass real-checkpoint
+    Hugging Face encoder parity and exported-core multimodal server checks.
 
 [ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
     single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
@@ -805,9 +808,8 @@
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
     and exported-core `ignition export` + `flare run` serving), and evaluate
     whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
-    analogous single-wave SM-relative stage-1 chunk schedule; also promote
-    `get_active_sm_count` from `b12x._lib.utils.device` to `b12x.preparation`
-    in `flashinfer`. Close once live Green Context, SM103/SM120, TP2, and
+    analogous single-wave SM-relative stage-1 chunk schedule. Close once live
+    Green Context, SM103/SM120, TP2, and
     exported-core checks pass.
 
 [ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
@@ -869,11 +871,21 @@
     CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
     serving and cross-architecture CUDA runs pass.
 
+[ ] Qualify Mistral 5 `--expert-scale-compression csf` on registered
+    `nemochonk-nano` and `nemochonk-flash` checkpoints with matched isolated
+    native-vs-`csf` exports (same TP, graph catalog, and flags). Reconcile
+    `_NANO_CSF_DEVICE_BYTES` and `_FLASH_CSF_DEVICE_BYTES` in
+    `hyperflare_recipes/recipes/mistral5/recipe.py` (currently conservative 29%
+    modelled estimates) against measured per-rank resident deltas. Close once
+    isolated native-vs-`csf` exports and budgets are recorded in
+    `docs/models/mistral.md`.
+
 [ ] Qualify preparation-time ConcurrentSharedExpert schedule selection
     (`select_shared_expert_schedule` / `tune_shared_expert_schedules` in
     `hyperflare_recipes/components/expert_overlap.py`, wired into
-    `hyperflare_recipes/recipes/nemotron_h/` and
-    `hyperflare_recipes/recipes/glm53/`) through full-checkpoint Layer-3
+    `hyperflare_recipes/recipes/nemotron_h/`,
+    `hyperflare_recipes/recipes/glm53/`, `hyperflare_recipes/recipes/glm54/`,
+    and `hyperflare_recipes/recipes/qwen38/`) through full-checkpoint Layer-3
     `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
     SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
     (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
@@ -1060,6 +1072,19 @@
     for both `ring_swa` and `paged_swa`). Close once exported-core serving and
     SM120/SM103 CUDA runs pass.
 
+[ ] Qualify batched speculative SWA ring commits
+    (`_commit_spec_swa_ring_batched_kernel` and
+    `flare::glm54_commit_spec_swa_ring_batched` in
+    `hyperflare_recipes/recipes/glm54/stack.py`) through Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU speculative serving
+    on a GLM-5.4 checkpoint, and run
+    `tests/recipes/test_glm54_stack_cuda.py -k "speculative or dynamic_state_rows"`
+    (requires >32 GiB GPU memory for the 6-layer synthetic 256-expert bundle),
+    measure the 28-layer staged-record slab copy cost in compiled paths, and
+    run `tests/recipes/test_glm54_swa_ring_cuda.py` on high-memory SM120,
+    SM121, and SM103 hardware. Close once exported-core speculative serving
+    parity, throughput, and target-SKU CUDA runs pass.
+
 [ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
     (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
     `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
@@ -1070,3 +1095,20 @@
     timings are verified. Close when exported-core multi-GPU decode, verify,
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
+
+[ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
+    serving (`ignition export` and live `flare run CORE`, requiring Helios at
+    or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
+    asynchronous `Execution.grammar_delivery` enabled across remaining recipes
+    (`qwen38`, `glm53`, `glm54`, `gemma4`, etc.) and SM103 topologies. Verified
+    so far: unit wiring, `deepseek41/staged.py` CPU/CUDA speculative grammar,
+    sharded-vocabulary mask tests, and SM120 `FLARE_RUN_TP_CUDA_TESTS=1` suites
+    (`test_grammar_delivery_wiring.py`, `test_deepseek41_staged.py`,
+    `test_deepseek41_persistent_decode_cuda.py`, `test_qwen38_bootstrap.py`);
+    SM120 single-host TP4 default staged `deepseek41` (`staged_compile=True`,
+    `--vocabulary-parallel-sampling`, `C=64`, `MTP-7`) `ignition export` + live
+    `flare run CORE` constrained (`strict: true` JSON schema & DSML tool calls),
+    mixed, and unconstrained serving; and SM121 multi-host RoCE TP2 (`mistral5`)
+    and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
+    sibling multi-rank exported cores pass constrained and unconstrained serving
+    parity checks.

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -1488,12 +1488,7 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    import b12x
-
-    getter = getattr(b12x, "get_active_sm_count", None)
-    if getter is None:
-        from b12x._lib.utils.device import get_active_sm_count as getter
-    return int(getter(dev))
+    return int(get_active_sm_count(dev))
 
 
 def session_autotune_enabled(session) -> bool:
@@ -2322,6 +2317,12 @@ class SharedExpertScheduleTuning:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
 
+    def bind_defaults(self) -> None:
+        """Bind each target's default without building trials or inspecting child plans."""
+        for entry in self._entries:
+            entry.apply_schedule(entry.default_schedule)
+        self._entries.clear()
+
     def _grouped_entries(
         self,
     ) -> list[tuple[SharedExpertScheduleKey, str, list[_ScheduleTargetEntry]]]:
@@ -2607,6 +2608,13 @@ def has_shared_expert_schedule_targets(session) -> bool:
         return False
     registry = _session_schedule_registry(session, create=False)
     return bool(registry)
+
+
+def bind_default_shared_expert_schedules(session) -> None:
+    """Drain schedule targets when preparation skips forward compilation."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is not None:
+        registry.bind_defaults()
 
 
 def tune_shared_expert_schedules(
