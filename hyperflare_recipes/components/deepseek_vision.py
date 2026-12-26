@@ -215,6 +215,44 @@ class VisionInputs:
 
 
 @dataclass(frozen=True)
+class OffloadVisionInputs:
+    """Direct BF16 image feature inputs for externally encoded vision sidecars."""
+
+    vision_feature_values: torch.Tensor
+    vision_num_features: torch.Tensor
+    vision_slot: torch.Tensor
+    vision_generation: torch.Tensor
+    vision_feature_offset: torch.Tensor
+
+    @classmethod
+    def allocate(cls, device, *, max_features, hidden, host_allocator=None):
+        if max_features <= 0 or hidden <= 0:
+            raise ValueError("max_features and hidden must be positive integers")
+
+        def pzeros(shape, dtype=torch.int32):
+            return persistent_zeros(shape, dtype, device)
+
+        if host_allocator is not None:
+            feature_values = host_allocator(
+                "vision_feature_values", (max_features, hidden), torch.bfloat16
+            ).device_view
+            feature_values.zero_()
+        else:
+            feature_values = pzeros((max_features, hidden), torch.bfloat16)
+
+        return cls(
+            feature_values,
+            pzeros((1,)),
+            persistent_empty((1,), torch.int32, device).fill_(-1),
+            pzeros((1,), torch.int64),
+            pzeros((1,)),
+        )
+
+    def buffers(self):
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
 class VisionScratch:
     patches: torch.Tensor
     residual: torch.Tensor
@@ -711,6 +749,19 @@ class VisionState:
         self._inject_impl(metadata, embedding, row_indices=row_indices)
 
 
+def _validate_vision_request(i, s, max_features):
+    r = s.requests
+    slot = i.vision_slot.long().clamp(0, r.capacity - 1)
+    features, offset = i.vision_num_features, i.vision_feature_offset
+    current = (i.vision_slot >= 0) & (i.vision_slot < r.capacity)
+    current &= (i.vision_generation == r.generation[slot]) & (r.status[slot] == 1)
+    valid = current & (features > 0) & (features <= max_features)
+    valid &= (offset >= 0) & (offset.long() + features.long() <= s.arena.shape[1])
+    valid &= (offset == 0) | ((s.generation[slot] == i.vision_generation) & (s.count[slot] == offset))
+    valid &= (s.feature_slot >= 0) & (s.feature_slot < s.arena.shape[0])
+    return valid
+
+
 class PreparedVisionGeneration:
     compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
 
@@ -720,16 +771,11 @@ class PreparedVisionGeneration:
 
     def __call__(self):
         e, s = self.encoder, self.state
-        i, r = e.inputs, s.requests
+        i = e.inputs
         capacity = e.capacity
-        slot = i.vision_slot.long().clamp(0, r.capacity - 1)
         count, features = i.vision_num_patches, i.vision_num_features
-        offset = i.vision_feature_offset
-        current = (i.vision_slot >= 0) & (i.vision_slot < r.capacity)
-        current &= (i.vision_generation == r.generation[slot]) & (r.status[slot] == 1)
-        valid = current & (count > 0) & (count <= capacity) & (features > 0) & (features <= capacity // 9)
-        valid &= (offset >= 0) & (offset + features <= s.arena.shape[1])
-        valid &= (offset == 0) | ((s.generation[slot] == i.vision_generation) & (s.count[slot] == offset))
+        valid = _validate_vision_request(i, s, capacity // 9)
+        valid &= (count > 0) & (count <= capacity)
         valid &= (i.vision_cu_seqlens[0] == 0) & (i.vision_cu_seqlens[1] == count)
         patch_live = torch.arange(capacity, device=count.device) < count
         indices = i.vision_merge_indices[: capacity // 9]
@@ -740,7 +786,6 @@ class PreparedVisionGeneration:
             ~patch_live[:, None]
             | ((i.vision_position_ids[:capacity] >= 0) & (i.vision_position_ids[:capacity] < e.position_limit))
         ).all()
-        valid &= (s.feature_slot >= 0) & (s.feature_slot < s.arena.shape[0])
         errors = (~valid).to(torch.int32)
         pixels = torch.where(valid & patch_live[:, None], i.vision_pixel_values[:capacity], 0).to(torch.bfloat16)
         positions = torch.where(valid & patch_live[:, None], i.vision_position_ids[:capacity], 0)
@@ -751,3 +796,30 @@ class PreparedVisionGeneration:
         finite = (~feature_live[:, None] | torch.isfinite(output)).all()
         errors = errors | (~finite).int() * 64
         self.publish(output, num_features, errors)
+
+
+class PreparedVisionPublish:
+    """Validate and publish externally encoded BF16 image features into VisionState.arena."""
+
+    compilation_namespace_exclude = ("tiered_moe_offload", "tiered_moe_weights")
+
+    def __init__(self, inputs, state, completion, frame, sequence):
+        values = inputs.vision_feature_values
+        if values.ndim != 2 or values.shape[1] != state.arena.shape[2] or values.dtype != state.arena.dtype:
+            raise ValueError(
+                f"vision_feature_values must be 2D {state.arena.dtype} with width {state.arena.shape[2]}, "
+                f"got {tuple(values.shape)} {values.dtype}"
+            )
+        self.inputs, self.state = inputs, state
+        self.capacity = values.shape[0]
+        self.publish = PreparedFeaturePublication(state, inputs, completion, frame, sequence)
+
+    def __call__(self):
+        i, s = self.inputs, self.state
+        features = i.vision_num_features
+        valid = _validate_vision_request(i, s, self.capacity)
+        live = valid & (torch.arange(self.capacity, device=features.device) < features)
+        finite = (~live[:, None] | torch.isfinite(i.vision_feature_values)).all()
+        errors = (~valid).to(torch.int32) | (~finite).to(torch.int32) * 64
+        num_features = torch.where(valid & finite, features, 0)
+        self.publish(i.vision_feature_values, num_features, errors)

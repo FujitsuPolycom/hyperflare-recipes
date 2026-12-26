@@ -42,7 +42,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False, dcp_degree: int = 1):
+            regions=(), steering=False, dcp_degree: int = 1, patch_capacities=PATCH_CAPACITIES):
     if isinstance(dcp_degree, bool) or not isinstance(dcp_degree, int):
         raise TypeError("dcp_degree must be an integer")
     expected_page_tokens = dcp_page_tokens(dcp_degree)
@@ -77,6 +77,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag,
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
-        graphs=graphs, vision={**VISION, "feature_slots": image_slots} if vision else TEXT_VISION,
+        graphs=graphs,
+        vision={**VISION, "patch_capacities": list(patch_capacities), "feature_slots": image_slots} if vision else TEXT_VISION,
         frontend=VISION_FRONTEND if vision else FRONTEND,
         core_parameters=core_parameters)

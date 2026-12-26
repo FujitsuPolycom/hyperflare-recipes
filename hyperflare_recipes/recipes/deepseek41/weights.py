@@ -206,13 +206,14 @@ class ModelWeights:
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, offload_vision=False):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
+        offload_vision = bool(offload_vision)
         mem = None if policy is None else policy.memory
         park_embedding = bool(mem is not None and mem.embed_host and host_allocator is not None)
-        park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
+        park_vision = bool(not offload_vision and mem is not None and mem.vision_host and host_allocator is not None)
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
         zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
@@ -226,7 +227,8 @@ class ModelWeights:
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
-                                 peers=peers) as loader:
+                                 peers=peers,
+                                 offload_vision=offload_vision) as loader:
             if park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
@@ -267,8 +269,9 @@ class ModelWeights:
                 elif markov_head_quantization == "fp8":
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
             if config.vision is not None and not park_vision:
+                vision_prefixes = ("image_",) if offload_vision else ("vision.", "aligner.", "image_")
                 vision = {name: loader.load_tensor(name) for name in loader._sources
-                          if name.startswith(("vision.", "aligner.", "image_"))}
+                          if name.startswith(vision_prefixes)}
             replicated_attention = None
             if row_shard_attention and shard.world_size > 1:
                 if zero_rep_attention:
@@ -303,13 +306,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
-                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None,
+                 offload_vision=False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         from .exl3 import Exl3DequantCache
 
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
+        self.offload_vision = bool(offload_vision)
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
@@ -711,9 +716,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
 
     def _selected_names(self):
+        vision_prefixes = ("image_",) if self.offload_vision else ("vision.", "aligner.", "image_")
         return {name for name in super()._selected_names()
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
-                    or name.startswith(("vision.", "aligner.", "image_"))
+                    or name.startswith(vision_prefixes)
                     or name in ("embed.weight", "norm.weight", "head.weight",
                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name

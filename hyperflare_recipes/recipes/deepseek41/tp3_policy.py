@@ -1514,11 +1514,11 @@ class DeepSeek41TP3Policy:
             dcp_degree=dcp_degree,
         )
 
-    def target_weight_fingerprint_fields(self) -> dict[str, Any]:
+    def target_weight_fingerprint_fields(self, *, vision_host: bool | None = None) -> dict[str, Any]:
         """Return TP-invariant target-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
         return {
             "embed_host": self.memory.embed_host,
-            "vision_host": self.memory.vision_host,
+            "vision_host": self.memory.vision_host if vision_host is None else bool(vision_host),
             "zero_rep_attention": self.memory.zero_rep_attention,
             "rep_wob": self.memory.rep_wob,
             "weight_prepack": self.prefill.weight_prepack,
@@ -1532,20 +1532,31 @@ class DeepSeek41TP3Policy:
             "markov_embed_host": self.memory.markov_embed_host,
         }
 
-    def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
+    def has_non_legacy_target_weight_layout(
+        self,
+        *,
+        steering_sidecar_sha256: str | None = None,
+        vision_host: bool | None = None,
+    ) -> bool:
         """Return True when target weight layout diverges from legacy default cores."""
         return (
             steering_sidecar_sha256 is not None
-            or self.target_weight_fingerprint_fields() != self._LEGACY_TARGET_WEIGHT_FIELDS
+            or self.target_weight_fingerprint_fields(vision_host=vision_host)
+            != self._LEGACY_TARGET_WEIGHT_FIELDS
         )
 
     def has_non_legacy_draft_weight_layout(self) -> bool:
         """Return True when draft weight layout diverges from legacy default cores."""
         return self.draft_weight_fingerprint_fields() != self._LEGACY_DRAFT_WEIGHT_FIELDS
 
-    def target_weight_layout_fingerprint(self, *, steering_sidecar_sha256: str | None = None) -> str:
+    def target_weight_layout_fingerprint(
+        self,
+        *,
+        steering_sidecar_sha256: str | None = None,
+        vision_host: bool | None = None,
+    ) -> str:
         """Stable SHA-256 fingerprint of target-weight layout for ``--reuse-weights`` checks."""
-        payload = self.target_weight_fingerprint_fields()
+        payload = self.target_weight_fingerprint_fields(vision_host=vision_host)
         if steering_sidecar_sha256 is not None:
             payload["steering_sidecar_sha256"] = steering_sidecar_sha256
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
