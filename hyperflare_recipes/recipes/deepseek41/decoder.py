@@ -100,6 +100,7 @@ from .attention import (
     _split_kv_pack_r1_views3,
     _split_kv_pack_r2,
     _split_kv_pack_r2_views3,
+    attended_dep_tensors,
     collapse_rmsnorm,
     commit_compressor_pending_3l,
     normalize,
@@ -7137,7 +7138,7 @@ class PreparedLayer:
                             def _finish_ph_wo(att_t, _pa=p_ph_woa_early, _pbh=p_ph_wob_holder):
                                 _pb = _pbh[0]
                                 wo_a = weight_gather.assemble_wo_a_from_pending(_pa)
-                                wo_b = weight_gather.finish_wo_b_only(_pb, [att_t])
+                                wo_b = weight_gather.finish_wo_b_only(_pb, attended_dep_tensors(att_t))
                                 _finish_deferred_mlp1(wo_a.values if getattr(_pb, "static_wob", None) is not None else wo_b.values)
                                 wo = weight_gather.assemble_wo_weights(wo_a, wo_b)
                                 ph_wo_holder.append(wo)
@@ -7156,7 +7157,7 @@ class PreparedLayer:
                             wo_a_holder = []
 
                             def _finish_ph_wo_a(att_t, _ph=p_ph_wo_holder):
-                                wo_a = weight_gather.finish_wo_a_only(_ph[0], [att_t])
+                                wo_a = weight_gather.finish_wo_a_only(_ph[0], attended_dep_tensors(att_t))
                                 wo_a_holder.append(wo_a)
                                 return wo_a
 
@@ -7172,7 +7173,7 @@ class PreparedLayer:
 
                             def _finish_ph_wo(att_t, _ph=p_ph_wo_holder):
                                 _p = _ph[0]
-                                wo = weight_gather.finish_wo_only(_p, [att_t])
+                                wo = weight_gather.finish_wo_only(_p, attended_dep_tensors(att_t))
                                 _finish_deferred_mlp1(wo.wo_a.values if getattr(_p, "static_wob", None) is not None else wo.wo_b.values)
                                 ph_wo_holder.append(wo)
                                 return wo
@@ -7648,7 +7649,7 @@ class PreparedLayer:
 
                             def _finish_ph_wo(att_t, _pa=p_ph_woa_early, _pbh=p_ph_wob_holder):
                                 wo_a = weight_gather.assemble_wo_a_from_pending(_pa)
-                                wo_b = weight_gather.finish_wo_b_only(_pbh[0], [att_t])
+                                wo_b = weight_gather.finish_wo_b_only(_pbh[0], attended_dep_tensors(att_t))
                                 wo = weight_gather.assemble_wo_weights(wo_a, wo_b)
                                 ph_wo_holder.append(wo)
                                 return wo
@@ -7666,7 +7667,7 @@ class PreparedLayer:
                             wo_a_holder = []
 
                             def _finish_ph_wo_a(att_t, _ph=p_ph_wo_holder):
-                                wo_a = weight_gather.finish_wo_a_only(_ph[0], [att_t])
+                                wo_a = weight_gather.finish_wo_a_only(_ph[0], attended_dep_tensors(att_t))
                                 wo_a_holder.append(wo_a)
                                 return wo_a
 
@@ -7679,7 +7680,7 @@ class PreparedLayer:
                         else:
 
                             def _finish_ph_wo(att_t, _ph=p_ph_wo_holder):
-                                wo = weight_gather.finish_wo_only(_ph[0], [att_t])
+                                wo = weight_gather.finish_wo_only(_ph[0], attended_dep_tensors(att_t))
                                 ph_wo_holder.append(wo)
                                 return wo
 
@@ -8154,7 +8155,7 @@ class PreparedLayer:
 
                             def _finish_ph_wo(att_t, _pa=p_ph_woa_early, _pb=p_ph_wob):
                                 wo_a = weight_gather.assemble_wo_a_from_pending(_pa)
-                                wo_b = weight_gather.finish_wo_b_only(_pb, [att_t])
+                                wo_b = weight_gather.finish_wo_b_only(_pb, attended_dep_tensors(att_t))
                                 _finish_deferred_mlp1(wo_a.values if getattr(_pb, "static_wob", None) is not None else wo_b.values)
                                 wo = weight_gather.assemble_wo_weights(wo_a, wo_b)
                                 ph_wo_holder.append(wo)
@@ -8173,7 +8174,7 @@ class PreparedLayer:
                             wo_a_holder = []
 
                             def _finish_ph_wo_a(att_t, _p=p_ph_wo):
-                                wo_a = weight_gather.finish_wo_a_only(_p, [att_t])
+                                wo_a = weight_gather.finish_wo_a_only(_p, attended_dep_tensors(att_t))
                                 wo_a_holder.append(wo_a)
                                 return wo_a
 
@@ -8194,7 +8195,7 @@ class PreparedLayer:
                         else:
 
                             def _finish_ph_wo(att_t, _p=p_ph_wo):
-                                wo = weight_gather.finish_wo_only(_p, [att_t])
+                                wo = weight_gather.finish_wo_only(_p, attended_dep_tensors(att_t))
                                 _finish_deferred_mlp1(wo.wo_a.values if getattr(_p, "static_wob", None) is not None else wo.wo_b.values)
                                 ph_wo_holder.append(wo)
                                 return wo
@@ -8572,7 +8573,7 @@ class PreparedLayer:
 
                                     def _finish_l0_wo(att_t, _pa=p_ph_woa_early, _pb=p_ph_wob):
                                         wa = weight_gather.assemble_wo_a_from_pending(_pa)
-                                        wo_b = weight_gather.finish_wo_b_only(_pb, [att_t])
+                                        wo_b = weight_gather.finish_wo_b_only(_pb, attended_dep_tensors(att_t))
                                         wo = weight_gather.assemble_wo_weights(wa, wo_b)
                                         l0_wo_holder.append(wo)
                                         return wo
@@ -8623,7 +8624,7 @@ class PreparedLayer:
                                     l0_wo = l0_wo_holder[0]
                                 else:
                                     l0_wo_a = weight_gather.assemble_wo_a_from_pending(p_ph_woa_early)
-                                    l0_wo_b = weight_gather.finish_wo_b_only(p_ph_wob, [att_a_mla])
+                                    l0_wo_b = weight_gather.finish_wo_b_only(p_ph_wob, attended_dep_tensors(att_a_mla))
                                     l0_wo = weight_gather.assemble_wo_weights(l0_wo_a, l0_wo_b)
                                     att_a = self.attention.run_output_projection(
                                         att_a_mla,
@@ -8651,7 +8652,7 @@ class PreparedLayer:
                                     l0_woa_holder = []
 
                                     def _finish_l0_woa(att_t, _p=p_ph_wo):
-                                        wa = weight_gather.finish_wo_a_only(_p, [att_t])
+                                        wa = weight_gather.finish_wo_a_only(_p, attended_dep_tensors(att_t))
                                         l0_woa_holder.append(wa)
                                         return wa
 
@@ -8676,7 +8677,7 @@ class PreparedLayer:
                                 else:
 
                                     def _finish_l0_wo(att_t, _p=p_ph_wo):
-                                        wo = weight_gather.finish_wo_only(_p, [att_t])
+                                        wo = weight_gather.finish_wo_only(_p, attended_dep_tensors(att_t))
                                         l0_wo_holder.append(wo)
                                         return wo
 
@@ -8709,7 +8710,7 @@ class PreparedLayer:
                                 )
                                 if use_split_l0:
                                     l0_wo_holder = []
-                                    l0_wo_a = weight_gather.finish_wo_a_only(p_ph_wo, [att_a_mla])
+                                    l0_wo_a = weight_gather.finish_wo_a_only(p_ph_wo, attended_dep_tensors(att_a_mla))
 
                                     def _finish_l0_wob(wo_a_dep, _p=p_ph_wo):
                                         wo_b = weight_gather.finish_wo_b_only(_p, [wo_a_dep])
@@ -8725,7 +8726,7 @@ class PreparedLayer:
                                     )
                                     l0_wo = l0_wo_holder[0]
                                 else:
-                                    l0_wo = weight_gather.finish_wo_only(p_ph_wo, [att_a_mla])
+                                    l0_wo = weight_gather.finish_wo_only(p_ph_wo, attended_dep_tensors(att_a_mla))
                                     att_a = self.attention.run_output_projection(
                                         att_a_mla,
                                         positions=self.attention.token_offsets[: self.shard_tokens],
@@ -8776,9 +8777,10 @@ class PreparedLayer:
                             else:
 
                                 def _finish_l0_wo(att_t, _pa=p_l0_woa, _pb=p_l0_wob):
-                                    wo = weight_gather.finish_wo(_pa, _pb, [att_t])
+                                    att_deps = attended_dep_tensors(att_t)
+                                    wo = weight_gather.finish_wo(_pa, _pb, att_deps)
                                     if l0_decouple_h2d_wob:
-                                        _kick_src_b(att_t if getattr(_pb, "static_wob", None) is not None else wo.wo_b.values)
+                                        _kick_src_b(att_deps[0] if getattr(_pb, "static_wob", None) is not None else wo.wo_b.values)
                                     l0_wo_holder.append(wo)
                                     return wo
 
@@ -8829,9 +8831,10 @@ class PreparedLayer:
                                 )
                                 l0_wo = l0_wo_holder[0]
                             else:
-                                l0_wo = weight_gather.finish_wo(p_l0_woa, p_l0_wob, [att_a_mla])
+                                att_deps = attended_dep_tensors(att_a_mla)
+                                l0_wo = weight_gather.finish_wo(p_l0_woa, p_l0_wob, att_deps)
                                 if l0_decouple_h2d_wob:
-                                    _kick_src_b(att_a_mla if getattr(p_l0_wob, "static_wob", None) is not None else l0_wo.wo_b.values)
+                                    _kick_src_b(att_deps[0] if getattr(p_l0_wob, "static_wob", None) is not None else l0_wo.wo_b.values)
                                 att_a = self.attention.run_output_projection(
                                     att_a_mla,
                                     positions=self.attention.token_offsets[: self.shard_tokens],
