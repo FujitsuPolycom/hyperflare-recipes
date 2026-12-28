@@ -24,6 +24,7 @@ from hyperflare_recipes.recipes.mistral5.decoder import (
     DecoderWorkspaces,
     Mistral5Metadata,
     PreparedMistral5Decoder,
+    decoder_gdp_gated_scratch_flags,
 )
 from hyperflare_recipes.recipes.mistral5.gdp import (
     GDPMetadata,
@@ -978,9 +979,17 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda(dual: bool) -> 
             max_record_slots=batch * width,
             prefill_weights=weights,
         )
+        gdp_mx, gdp_bf16 = decoder_gdp_gated_scratch_flags(
+            weights,
+            mixed_token_capacity(batch, 1, prefill),
+            tokens_w4,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_scratch = DecoderScratch.allocate(
             tokens_w4, cfg, device, logit_rows=mixed_sample_rows(batch, width),
-            allocate_quantized_lm_head=dual, include_mxfp8_gdp_gated=dual, include_bf16_gdp_gated=True,
+            allocate_quantized_lm_head=dual, include_mxfp8_gdp_gated=gdp_mx, include_bf16_gdp_gated=gdp_bf16,
         )
         shared_gdp_scratch = MixedGDPScratch.allocate(prefill, batch * width, cfg.gdp, device)
         shared_mtp_scratch = MixedPromptMTPScratch.allocate(prefill, batch, cfg.dim, device)
@@ -1033,7 +1042,8 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda(dual: bool) -> 
         if dual:
             assert w4_round.mixed_decoder.weights is weights
             assert spec_ctx.weights is decode_weights
-            assert shared_scratch.gdp.gated is not None
+            assert shared_scratch.gdp.gated is None
+            assert shared_scratch.gdp.gated_mx is not None
             rounded = shared_scratch.quantized_lm_head_rounded
             assert rounded is not None
             assert any(t is rounded for t in _decoder_scratch_tensors(shared_scratch))

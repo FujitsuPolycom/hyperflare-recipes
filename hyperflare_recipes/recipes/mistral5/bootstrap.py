@@ -3679,11 +3679,6 @@ def _prepare_rank_body(
             session=session,
             device=device,
         )
-        if config.dual_nvfp4_decode:
-            # Decode and verification use NVFP4 projections. Their GDP path needs
-            # BF16 gated scratch even when prefill keeps MXFP8 weights.
-            prefill_all_fused = False
-            prefill_gdp_bf16 = True
         prefill_idx_mx, prefill_idx_bf16 = decoder_indexer_q_scratch_flags(
             weights,
             min_shared_tokens,
