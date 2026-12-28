@@ -107,10 +107,21 @@
   (tracked in [`docs/TODO.txt`](../TODO.txt)).
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
-  dedicated side stream concurrently with the paired mixer and shared-expert TP
-  all-reduces, reserving collective SMs (and at least `max(4, sm_count // 4)`
-  SMs during decode/verify) and registering each concurrent collective/expert
-  pair with the shared MoE workspace. On `TP1`, prefill and tiny-batch
+  dedicated side stream concurrently with the paired mixer (and, on overlapped
+  `prefill` and `mixed` passes, with the separate `shared_all_reduce`),
+  reserving collective SMs (and at least `max(4, sm_count // 4)` SMs during
+  decode/verify) and registering each concurrent collective/expert pair with
+  the shared MoE workspace. On `TP > 1` `decode`, `verify`, and serial
+  (`--no-stream-overlap`) passes whose fused payload (`tokens * (d_lat + dim) * 2`)
+  fits collective runtime capacity and whose `d_lat` and `dim` are multiples of
+  8, `LatentMoEScratch` packs local routed latent and shared-expert outputs
+  into adjacent contiguous slices of one BF16 buffer and `PreparedLatentMoE`
+  reduces both in a single `PreparedAllReduce` after joining the routed side
+  stream (omitting `shared_all_reduce` from concurrent workspace registration).
+  Overlapped `prefill` and `mixed` passes (`stream_overlap=true`) keep
+  `shared_all_reduce` separate so large shared-output reductions continue
+  overlapping with the concurrent routed side stream. On `TP1`, prefill and
+  tiny-batch
   speculative verify (`batch * width < 16`) serialize routed experts on the
   main stream (avoiding CTA/L2 contention and a prefill-sized MoE workspace),
   while decode and larger verify batches (`batch * width >= 16`) retain
@@ -147,6 +158,11 @@
   count with a cache-write absorption lane sharing offset-zero slices of the
   prefill cache-write scratch; TP all-reduces and vocabulary all-gathers write
   directly into disjoint destination buffers without post-collective copies. On
+  `TP > 1` topologies where `d_lat` and `dim` are multiples of 8 and every MTP
+  decode capacity fits collective runtime capacity, MTP decode lanes pack local
+  routed latent and shared-expert outputs into one fused `(rows, d_lat + dim)`
+  all-reduce via `_MTPCollectives` (widening the one-shot collective runtime
+  when needed). On
   tensor-parallel topologies, speculative MTP draft proposals, target
   verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
   and raw logprobs operate directly on rank-local FP32 vocabulary shards via

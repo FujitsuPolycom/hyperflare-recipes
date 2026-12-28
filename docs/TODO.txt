@@ -1480,3 +1480,18 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     unified multi-TP and discrete SM120 rebuilds alongside the existing 4x GB10
     TP4 `--reuse-weights` verification. Close once those rebuild modes and
     topologies pass exported-core parity and native serving checks.
+
+[ ] Qualify isolated single-variable exported-core `ignition export` and live
+    `flare run CORE` serving A/B for fused Mistral 5 Shortcut Latent MoE and
+    MTP all-reduces (`PreparedLatentMoE(..., fuse_all_reduce=True)` and
+    `PreparedMistral5MTP(..., fuse_moe_all_reduce=True)` in
+    `hyperflare_recipes/recipes/mistral5/{moe,decoder,mtp,bootstrap}.py`) on
+    single-host SM120 PCIe (`nemochonk-nano` TP2, `nemochonk-flash` TP4) and
+    cross-node SM121 RoCE (`nemochonk-nano` TP2, `nemochonk-flash` TP2)
+    topologies. CPU contracts, real-kernel SM120 TP2 CUDA parity and
+    poisoned-scratch CUDA-graph replay (`PreparedLatentMoE`,
+    `PreparedMistral5Decoder`, and `PreparedMistral5MTP`), and isolated
+    multi-layer collective CUDA-graph A/B benchmarks on 2x SM120 PCIe and
+    2x SM121 RoCE are verified. Close once matched isolated unfused-vs-fused
+    exported-core `flare run` parity and latency measurements pass on target
+    topologies and are recorded in `docs/models/mistral.md`.

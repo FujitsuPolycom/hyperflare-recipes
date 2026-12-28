@@ -141,6 +141,7 @@ from .mixed import (
     PreparedMixedW1Core,
     PreparedMixedW1Round,
 )
+from .moe import can_fuse_moe_all_reduce, can_pack_fused_moe_all_reduce
 from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
 from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
 from .recipe import (
@@ -395,8 +396,18 @@ def _collective_runtimes(
     vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
     max_tokens = max(config.prefill_chunk_size, sample_rows, config.packed_prefill_max_tokens, config.mixed_max_tokens)
     vision_tokens = _vision_all_reduce_tokens(config, model_cfg)
+    moe_cfg = getattr(model_cfg, "moe", None)
+    fused_moe_rows = max(sample_rows, max(config.batch_capacities, default=1))
+    fused_moe_tokens = (
+        -(-(fused_moe_rows * (int(moe_cfg.expert_latent_dim) + model_cfg.dim)) // model_cfg.dim)
+        if moe_cfg is not None and can_pack_fused_moe_all_reduce(int(moe_cfg.expert_latent_dim), model_cfg.dim)
+        else 0
+    )
     if coordinator is not None and coordinator.spans_hosts:
-        one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
+        one_shot_tokens = max(
+            _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True),
+            fused_moe_tokens,
+        )
         gather_bytes = max(
             vocab_gather_rows * (VOCABULARY // world_size) * 4,
             sample_rows * 256 * 4,
@@ -442,10 +453,13 @@ def _collective_runtimes(
     if cleanup is not None and dma_collective is not None:
         cleanup.collectives.append(dma_collective)
     prefill_collective = dma_collective if uses_prefill_dma else None
-    one_shot_tokens = _one_shot_all_reduce_tokens(
-        config,
-        slots,
-        uses_prefill_dma=prefill_collective is not None,
+    one_shot_tokens = max(
+        _one_shot_all_reduce_tokens(
+            config,
+            slots,
+            uses_prefill_dma=prefill_collective is not None,
+        ),
+        fused_moe_tokens,
     )
     if vision_tokens > 0 and dma_collective is None:
         one_shot_tokens = max(one_shot_tokens, vision_tokens)
@@ -1550,11 +1564,13 @@ class _MTPCollectives:
         session,
         name: str,
         include_vocab_gather: bool = True,
+        fused_moe_row_counts: tuple[int, ...] = (),
     ) -> None:
         self._dim = dim
         self._latent_dim = latent_dim
         self._dim_ar: dict[int, PreparedAllReduce] = {}
         self._latent_ar: dict[int, PreparedAllReduce] = {}
+        self._fused_moe_ar: dict[int, PreparedAllReduce] = {}
         self._vocab_ag: dict[int, PreparedAllGather] = {}
         if runtime is not None and getattr(runtime, "world_size", 1) > 1:
             dim_rows = tuple(sorted(set(dim_row_counts)))
@@ -1589,6 +1605,23 @@ class _MTPCollectives:
                     ar_l.functional(session=session)
                     self._latent_ar[rows] = ar_l
 
+            fused_rows = tuple(sorted(set(fused_moe_row_counts)))
+            if fused_rows:
+                fused_width = latent_dim + dim
+                fused_src = torch.zeros((fused_rows[-1], fused_width), dtype=torch.bfloat16, device=device)
+                fused_dst = torch.empty_like(fused_src)
+                for rows in fused_rows:
+                    ar_m = PreparedAllReduce(
+                        fused_src[:rows],
+                        fused_dst[:rows],
+                        runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_moe_{rows}",
+                    )
+                    ar_m.functional(session=session)
+                    self._fused_moe_ar[rows] = ar_m
+
             if include_vocab_gather:
                 vocab_rows = tuple(sorted(set(vocab_row_counts)))
                 if vocab_rows:
@@ -1608,7 +1641,14 @@ class _MTPCollectives:
 
     def all_reduce(self, tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
-        table = self._dim_ar if cols == self._dim else self._latent_ar
+        if cols == self._dim:
+            table = self._dim_ar
+        elif cols == self._latent_dim:
+            table = self._latent_ar
+        elif cols == self._latent_dim + self._dim:
+            table = getattr(self, "_fused_moe_ar", {})
+        else:
+            raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
         op = table.get(rows)
         if op is None:
             raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
@@ -1624,6 +1664,30 @@ class _MTPCollectives:
         if op is None:
             raise KeyError(f"no prepared MTP vocab all-gather for {rows} rows")
         return op(local_logits, out)
+
+
+def _should_fuse_mtp_moe_all_reduce(
+    *,
+    world_size: int,
+    latent_dim: int,
+    hidden: int,
+    decode_caps: tuple[int, ...],
+    runtime,
+    prefill_runtime=None,
+) -> bool:
+    """Return True when MTP routed and shared MoE all-reduces can fuse across all decode capacities."""
+    if not decode_caps:
+        return False
+    return all(
+        can_fuse_moe_all_reduce(
+            world_size=world_size,
+            tokens=rows,
+            latent_dim=latent_dim,
+            hidden=hidden,
+            runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+        )
+        for rows in decode_caps
+    )
 
 
 class _SpeculativeContext:
@@ -1719,10 +1783,19 @@ class _SpeculativeContext:
             else max_prefill_tokens
         )
         logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
+        fuse_mtp_moe_ar = _should_fuse_mtp_moe_all_reduce(
+            world_size=weights.shard.world_size,
+            latent_dim=weights.config.moe.expert_latent_dim,
+            hidden=weights.config.dim,
+            decode_caps=decode_caps,
+            runtime=runtime,
+            prefill_runtime=prefill_runtime,
+        )
         self.mtp_collectives = (
             _MTPCollectives(
                 dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, eff_max_prefill_tokens})),
-                latent_row_counts=decode_caps,
+                latent_row_counts=() if fuse_mtp_moe_ar else decode_caps,
+                fused_moe_row_counts=decode_caps if fuse_mtp_moe_ar else (),
                 vocab_row_counts=decode_caps,
                 dim=weights.config.dim,
                 latent_dim=weights.config.moe.expert_latent_dim,
@@ -1770,6 +1843,7 @@ class _SpeculativeContext:
             prefill_compute_logits=False,
             name="mistral5.mtp",
             context=None if self.mtp_local_window is not None else context,
+            fuse_moe_all_reduce=fuse_mtp_moe_ar,
         )
         self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
