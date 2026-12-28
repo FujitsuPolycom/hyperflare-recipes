@@ -2845,6 +2845,7 @@ class PreparedMistral5MTP:
         sample_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         activation_mode: str = "auto",
         prefill_compute_logits: bool = True,
+        prefill_weights: MTPWeights | None = None,
         name: str = "mistral5.mtp",
         context: ContextParallel | None = None,
     ) -> None:
@@ -2984,6 +2985,7 @@ class PreparedMistral5MTP:
             )
         self._decode = self._decode_lanes[decode_caps[-1]]
 
+        prefill_mtp_weights = weights if prefill_weights is None else prefill_weights
         self._prefill: _MTPCacheWriteLane | _MTPLane
         if prefill_cache_only:
             self._prefill = _MTPCacheWriteLane(
@@ -2991,7 +2993,7 @@ class PreparedMistral5MTP:
                 config=config,
                 mtp_cfg=mtp_cfg,
                 dsa_cfg=dsa_cfg,
-                weights=weights,
+                weights=prefill_mtp_weights,
                 tok_embeddings=tok_embeddings,
                 pool=pool,
                 shard=tp_shard,
@@ -3033,7 +3035,7 @@ class PreparedMistral5MTP:
                 config=config,
                 mtp_cfg=mtp_cfg,
                 dsa_cfg=dsa_cfg,
-                weights=weights,
+                weights=prefill_mtp_weights,
                 tok_embeddings=tok_embeddings,
                 pool=pool,
                 shard=tp_shard,

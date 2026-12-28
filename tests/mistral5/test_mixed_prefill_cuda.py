@@ -923,8 +923,9 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda(dual: bool) -> 
         weights = replace(weights, lm_head=mxfp8_draft_head(weights.lm_head))
         decode_weights, projections = _nvfp4_decode_weights(weights)
         declared = declare_weights(
-            {"weights": weights, "decode": {"blocks": projections}},
-            components={"weights.lm_head": "lm_head"}, layers=("blocks",),
+            {"weights": weights, "decode": projections},
+            components={"weights.lm_head": "lm_head", "decode.mtp": "mtp"},
+            layers=("blocks",),
         )
         views = [tensor for name, _, tensor, _, _ in declared_views(declared) if name.startswith("decode.")]
         assert views and len({t.data_ptr() for t in views}) == len(views)

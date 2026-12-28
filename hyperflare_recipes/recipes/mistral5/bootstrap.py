@@ -1774,6 +1774,7 @@ class _SpeculativeContext:
             decode_batch_capacities=decode_caps,
             absorb_capacities=absorb_caps,
             prefill_cache_only=True,
+            prefill_weights=self.prefill_weights.mtp,
             max_pages_per_seq=blocks,
             default_depth=max(1, max_draft_tokens),
             shard=weights.shard,
@@ -2860,7 +2861,9 @@ def _preparation_identities(
         forward_namespace["lm_head_quantization"] = config.lm_head_quantization
     if config.dual_nvfp4_decode:
         tuning_payload["dual_nvfp4_decode"] = True
+        tuning_payload["dual_nvfp4_decode_all_dense"] = True
         forward_namespace["dual_nvfp4_decode"] = True
+        forward_namespace["dual_nvfp4_decode_all_dense"] = True
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -3057,6 +3060,7 @@ def prepare_rank(
                 gdp_quantization=config.gdp_quantization,
                 dense_quantization=config.dense_quantization,
                 lm_head_quantization=config.lm_head_quantization,
+                dual_nvfp4_decode=config.dual_nvfp4_decode,
                 expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
@@ -3095,7 +3099,7 @@ def prepare_rank(
         torch.cuda.empty_cache()
 
         decode_weights = weights
-        decode_projections = ()
+        decode_projections: _DecodeNVFP4Projections | None = None
         if config.dual_nvfp4_decode:
             with transient_storage_context(core_storage):
                 decode_weights, decode_projections = _nvfp4_decode_weights(weights)
@@ -3173,13 +3177,44 @@ def _shared_head_aliases(weights: Mistral5Weights) -> tuple[tuple[str, str], ...
     )
 
 
+@dataclass(frozen=True)
+class _DecodeMTPProjections:
+    """Attribute-addressed MTP decode projections so ``declare_weights`` assigns them to ``mtp``."""
+
+    linear: object | None = None
+    qkv_proj: object | None = None
+    wo: object | None = None
+    wq_b: object | None = None
+    routed_expert_down_proj: object | None = None
+    routed_expert_up_proj: object | None = None
+    w1: object | None = None
+    w2: object | None = None
+
+
+@dataclass(frozen=True)
+class _DecodeNVFP4Projections:
+    """Export-manifest container for NVFP4 decode copies without duplicating shared MXFP8 weights."""
+
+    blocks: tuple[dict[str, object], ...]
+    mtp: _DecodeMTPProjections | None = None
+
+    def __bool__(self) -> bool:
+        return bool(any(self.blocks) or self.mtp is not None)
+
+
 def _nvfp4_decode_weights(
     weights: Mistral5Weights,
-) -> tuple[Mistral5Weights, tuple[dict[str, object], ...]]:
-    """Copy block-level MXFP8 projections to NVFP4 for decode and speculative verify only.
+) -> tuple[Mistral5Weights, _DecodeNVFP4Projections | None]:
+    """Copy MXFP8 projections to NVFP4 for decode, speculative verify, and MTP drafting.
 
-    Only converted projections own additional storage. Group them by layer
-    so the export manifest never declares the shared backbone twice.
+    Only converted projections own additional storage. Group them under ``blocks``
+    and optional ``mtp`` so the export manifest declares every converted NVFP4
+    tensor once without duplicating shared MXFP8 weights. Backbone projections
+    converted include GDP, Sparse MQA/DSA ``wq_b``, dense FFNs, shared experts,
+    and MoE latent down/up. For ``weights.mtp``, decode-only projections are
+    already loaded directly as NVFP4 in ``weights.mtp`` (zero dead MXFP8 copy),
+    while prefill-shared ``linear`` and ``attention.qkv_proj`` receive NVFP4
+    decode copies here so MTP prefill cache-write stays in MXFP8.
     """
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
@@ -3189,51 +3224,89 @@ def _nvfp4_decode_weights(
     converted: dict[int, object] = {}
     extra_bytes = 0
 
-    def conv(name, weight):
+    def conv(target: dict[str, object], name: str, weight):
         nonlocal extra_bytes
         if not isinstance(weight, MXFP8LinearWeight):
             return weight
         key = id(weight)
         if key not in converted:
             converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
-            converted_weight = layer[name] = converted[key]
+            converted_weight = target[name] = converted[key]
             extra_bytes += sum(
-                int(getattr(converted_weight, name).nbytes)
-                for name in ("values", "scale_mma", "global_scale")
+                int(getattr(converted_weight, field).nbytes)
+                for field in ("values", "scale_mma", "global_scale")
             )
         return converted[key]
 
-    def conv_mlp(mlp):
+    def conv_mlp(target: dict[str, object], mlp):
         if not isinstance(mlp, UngatedMLPWeights):
             return mlp
-        return replace(mlp, w1=conv("w1", mlp.w1), w2=conv("w2", mlp.w2))
+        return replace(mlp, w1=conv(target, "w1", mlp.w1), w2=conv(target, "w2", mlp.w2))
+
+    def conv_mqa(target: dict[str, object], mixer: SparseMQAWeights) -> SparseMQAWeights:
+        indexer = mixer.indexer
+        if indexer is not None:
+            indexer = replace(indexer, wq_b=conv(target, "wq_b", indexer.wq_b))
+        return replace(
+            mixer,
+            qkv_proj=conv(target, "qkv_proj", mixer.qkv_proj),
+            wo=conv(target, "wo", mixer.wo),
+            indexer=indexer,
+        )
 
     blocks = []
-    projections = []
+    block_projections = []
     for block in weights.blocks:
-        layer = {}
-        projections.append(layer)
+        layer: dict[str, object] = {}
+        block_projections.append(layer)
         mixer = block.mixer
         if isinstance(mixer, GDPWeights):
-            mixer = replace(mixer, wqkv_gate=conv("wqkv_gate", mixer.wqkv_gate), wo=conv("wo", mixer.wo))
-        elif isinstance(mixer, SparseMQAWeights):
-            indexer = mixer.indexer
-            if indexer is not None:
-                indexer = replace(indexer, wq_b=conv("wq_b", indexer.wq_b))
             mixer = replace(
-                mixer, qkv_proj=conv("qkv_proj", mixer.qkv_proj), wo=conv("wo", mixer.wo), indexer=indexer
+                mixer,
+                wqkv_gate=conv(layer, "wqkv_gate", mixer.wqkv_gate),
+                wo=conv(layer, "wo", mixer.wo),
             )
+        elif isinstance(mixer, SparseMQAWeights):
+            mixer = conv_mqa(layer, mixer)
         ffn = block.ffn
         if isinstance(ffn, UngatedMLPWeights):
-            ffn = conv_mlp(ffn)
+            ffn = conv_mlp(layer, ffn)
         elif isinstance(ffn, LatentMoEWeights):
-            ffn = replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
+            ffn = replace(
+                ffn,
+                routed_expert_down_proj=conv(layer, "routed_expert_down_proj", ffn.routed_expert_down_proj),
+                routed_expert_up_proj=conv(layer, "routed_expert_up_proj", ffn.routed_expert_up_proj),
+                shared_experts=conv_mlp(layer, ffn.shared_experts),
+            )
         blocks.append(replace(block, mixer=mixer, ffn=ffn))
+
+    mtp = weights.mtp
+    mtp_layer: dict[str, object] = {}
+    if mtp is not None:
+        mtp_linear = conv(mtp_layer, "linear", mtp.linear)
+        mtp_attn = conv_mqa(mtp_layer, mtp.attention)
+        mtp_ffn = mtp.ffn
+        if isinstance(mtp_ffn, UngatedMLPWeights):
+            mtp_ffn = conv_mlp(mtp_layer, mtp_ffn)
+        elif isinstance(mtp_ffn, LatentMoEWeights):
+            mtp_ffn = replace(
+                mtp_ffn,
+                routed_expert_down_proj=conv(mtp_layer, "routed_expert_down_proj", mtp_ffn.routed_expert_down_proj),
+                routed_expert_up_proj=conv(mtp_layer, "routed_expert_up_proj", mtp_ffn.routed_expert_up_proj),
+                shared_experts=conv_mlp(mtp_layer, mtp_ffn.shared_experts),
+            )
+        mtp = replace(mtp, linear=mtp_linear, attention=mtp_attn, ffn=mtp_ffn)
+
+    decode_projections = _DecodeNVFP4Projections(
+        blocks=tuple(block_projections),
+        mtp=_DecodeMTPProjections(**mtp_layer) if mtp_layer else None,
+    )
     return replace(
         weights,
         blocks=tuple(blocks),
+        mtp=mtp,
         allocated_bytes=weights.allocated_bytes + extra_bytes,
-    ), tuple(projections)
+    ), (decode_projections if decode_projections else None)
 
 
 def _prepare_rank_body(
@@ -3254,7 +3327,7 @@ def _prepare_rank_body(
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
     decode_weights: Mistral5Weights | None = None,
-    decode_projections: tuple[dict[str, object], ...] = (),
+    decode_projections: _DecodeNVFP4Projections | None = None,
 ) -> PreparedModel:
     if decode_weights is None:
         decode_weights = weights
@@ -4349,7 +4422,9 @@ def _prepare_rank_body(
     if weights.steering is not None:
         weight_components["weights.steering"] = "steering"
     if decode_projections:
-        weight_roots["decode"] = {"blocks": decode_projections}
+        weight_roots["decode"] = decode_projections
+        if decode_projections.mtp is not None:
+            weight_components["decode.mtp"] = "mtp"
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
