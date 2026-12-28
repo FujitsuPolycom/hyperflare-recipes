@@ -42,7 +42,7 @@ from .gdp import (
     run_gdp_multi_layer_commit,
 )
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights
-from .moe import LatentMoEScratch, PreparedLatentMoE
+from .moe import LatentMoEScratch, PreparedLatentMoE, can_fuse_moe_all_reduce
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
 from .wide_residual import (
@@ -632,6 +632,40 @@ class _PreparedBlock:
     steering: LayerSteeringV2 | None = None
 
 
+def _should_fuse_moe_all_reduce(
+    *,
+    world_size: int,
+    stream_overlap: bool,
+    mode: str,
+    tokens: int,
+    latent_dim: int,
+    hidden: int,
+    runtime,
+    scratch: LatentMoEScratch,
+) -> bool:
+    """Return True when routed and shared MoE outputs should share one fused all-reduce.
+
+    Fusing is always beneficial when ``stream_overlap=False`` (serial execution) or during
+    small-batch ``decode``/``verify`` steps where routed experts finish before or close to
+    the mixer + shared MLP and two back-to-back collectives waste a round-trip barrier per
+    layer. On overlapped ``prefill``/``mixed`` steps, keeping ``shared_all_reduce`` separate
+    lets the large shared-output reduction overlap with the concurrent routed MoE side stream.
+    """
+    if world_size <= 1:
+        return False
+    if stream_overlap and mode in ("prefill", "mixed"):
+        return False
+    if scratch.fused_ar_in is None or scratch.fused_ar_out is None:
+        return False
+    return can_fuse_moe_all_reduce(
+        world_size=world_size,
+        tokens=tokens,
+        latent_dim=latent_dim,
+        hidden=hidden,
+        runtime=runtime,
+    )
+
+
 def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
     """Return True when any decoder mixer or FFN block consumes MXFP8 input projections."""
     for block in weights.blocks:
@@ -1158,6 +1192,16 @@ class PreparedMistral5Decoder:
                         emit_mxfp8_1=ffn_emit_mxfp8,
                         write_scale_rows=False,
                     )
+                    fuse_moe_ar = _should_fuse_moe_all_reduce(
+                        world_size=self.world_size,
+                        stream_overlap=self.stream_overlap,
+                        mode=self.mode,
+                        tokens=self.tokens,
+                        latent_dim=config.moe.expert_latent_dim,
+                        hidden=config.dim,
+                        runtime=runtime,
+                        scratch=self.scratch.moe,
+                    )
                     moe_layer = PreparedLatentMoE(
                         block_w.ffn,
                         config.moe,
@@ -1176,6 +1220,7 @@ class PreparedMistral5Decoder:
                         reserve_sms=moe_reserve_sms,
                         runtime=runtime,
                         coordinator=coordinator,
+                        fuse_all_reduce=fuse_moe_ar,
                     )
                     if self.stream_overlap:
                         if isinstance(moe_workspace, ScratchArena):
@@ -1402,6 +1447,8 @@ class PreparedMistral5Decoder:
                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
+                elif getattr(block.moe, "has_fused_collective", False):
+                    local_routed = block.moe.run_routed_local(shortcut_in)
                 else:
                     routed_out = block.moe.run_routed(shortcut_in)
 
@@ -1449,17 +1496,28 @@ class PreparedMistral5Decoder:
                     end_extra = None
                 else:
                     assert block.moe is not None
-                    shared_out = block.moe.run_shared(
-                        ffn_source,
-                        encoded_bases=None if ffn_mx is None else ffn_mx.bases,
-                    )
-                    if block.routed_task is not None:
-                        assert side_inputs is not None and side_outputs is not None
-                        block.routed_task.join(shared_out, side_inputs, side_outputs)
-                        if block.moe.has_routed_collective:
-                            routed_out = block.moe.finish_routed(side_outputs[0])
-                        else:
-                            routed_out = side_outputs[0]
+                    if getattr(block.moe, "has_fused_collective", False):
+                        local_shared = block.moe.run_shared_local(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(local_shared, side_inputs, side_outputs)
+                            local_routed = side_outputs[0]
+                        routed_out, shared_out = block.moe.finish_fused(local_routed, local_shared)
+                    else:
+                        shared_out = block.moe.run_shared(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(shared_out, side_inputs, side_outputs)
+                            if block.moe.has_routed_collective:
+                                routed_out = block.moe.finish_routed(side_outputs[0])
+                            else:
+                                routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out
                 if block.steering is not None:

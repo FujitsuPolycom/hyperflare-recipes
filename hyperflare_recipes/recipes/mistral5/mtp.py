@@ -1622,6 +1622,7 @@ class _MTPLane(_MTPCacheWriteLane):
         activation_mode: str,
         name: str,
         context: ContextParallel | None = None,
+        fuse_moe_all_reduce: bool = False,
     ) -> None:
         self.mode = mode
         self.max_pages = max_pages
@@ -1860,35 +1861,66 @@ class _MTPLane(_MTPCacheWriteLane):
             device=device,
         )
         self.latent_in = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-        self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-        self.local_routed_latent = (
-            torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
-            if self._use_disjoint_reduce
-            else self.routed_latent
+        use_fused_moe_ar = bool(
+            fuse_moe_all_reduce
+            and shard.world_size > 1
+            and (rows * latent_dim * 2) % 16 == 0
+            and (rows * dim * 2) % 16 == 0
         )
+        shared_w2_mx = (
+            workspace is not None
+            and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+            and uses_quantized_dense_activation(
+                rows,
+                activation_mode=activation_mode,
+                session=session,
+                device=device,
+            )
+        )
+        if use_fused_moe_ar:
+            self.fused_moe_ar_in: torch.Tensor | None = torch.zeros(
+                (rows * (latent_dim + dim),), dtype=torch.bfloat16, device=device
+            )
+            self.fused_moe_ar_out: torch.Tensor | None = (
+                torch.zeros((rows * (latent_dim + dim),), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.fused_moe_ar_in
+            )
+            self.local_routed_latent = self.fused_moe_ar_in[: rows * latent_dim].view(rows, latent_dim)
+            shared_output_view = self.fused_moe_ar_in[rows * latent_dim :].view(rows, dim)
+            self.routed_latent = self.fused_moe_ar_out[: rows * latent_dim].view(rows, latent_dim)
+            self.reduced_shared_out = self.fused_moe_ar_out[rows * latent_dim :].view(rows, dim)
+            self.shared_scratch = UngatedMLPScratch.allocate(
+                rows,
+                dim,
+                shared_inter,
+                device,
+                allocate_w2_mx=shared_w2_mx,
+                output=shared_output_view,
+            )
+        else:
+            self.fused_moe_ar_in = None
+            self.fused_moe_ar_out = None
+            self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+            self.local_routed_latent = (
+                torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.routed_latent
+            )
+            self.shared_scratch = UngatedMLPScratch.allocate(
+                rows,
+                dim,
+                shared_inter,
+                device,
+                allocate_w2_mx=shared_w2_mx,
+            )
+            self.reduced_shared_out = (
+                torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+                if self._use_disjoint_reduce
+                else self.shared_scratch.output
+            )
         self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-        self.shared_scratch = UngatedMLPScratch.allocate(
-            rows,
-            dim,
-            shared_inter,
-            device,
-            allocate_w2_mx=(
-                workspace is not None
-                and weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
-                and uses_quantized_dense_activation(
-                    rows,
-                    activation_mode=activation_mode,
-                    session=session,
-                    device=device,
-                )
-            ),
-        )
-        self.reduced_shared_out = (
-            torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
-            if self._use_disjoint_reduce
-            else self.shared_scratch.output
-        )
         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
 
         self.wo_proj = prepare_projection(
@@ -2462,6 +2494,8 @@ class _MTPLane(_MTPCacheWriteLane):
             *((self.tiered_local_weights,) if self.tiered_local_weights is not None else ()),
             *((self.tiered_prefill_acc,) if self.tiered_prefill_acc is not None else ()),
             self.latent_in,
+            *((self.fused_moe_ar_in,) if self.fused_moe_ar_in is not None else ()),
+            *((self.fused_moe_ar_out,) if self.fused_moe_ar_out is not None else ()),
             self.local_routed_latent,
             self.routed_latent,
             self.routed_normed,
@@ -2862,7 +2896,8 @@ class _MTPLane(_MTPCacheWriteLane):
         if early_tiered_demand is not None:
             # Overlap shared_mlp and down_proj with any remaining cold MTP expert H2D DMA.
             self.shared_mlp(self.normed)
-            self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+            if self.fused_moe_ar_in is None:
+                self._reduce(self.shared_scratch.output, self.reduced_shared_out)
             self.down_proj(self.shortcut_in)
             local_ids, local_weights = early_tiered_demand
             self.routed_experts.finish_staged(self.latent_in, local_ids, local_weights)
@@ -2878,7 +2913,17 @@ class _MTPLane(_MTPCacheWriteLane):
                 )
             else:
                 self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
-        self._reduce(self.local_routed_latent, self.routed_latent)
+            if self.fused_moe_ar_in is not None:
+                self.shared_mlp(self.normed)
+        if self.fused_moe_ar_in is not None:
+            assert self.fused_moe_ar_out is not None
+            fused_cols = int(self.local_routed_latent.shape[1]) + self.dim
+            self._reduce(
+                self.fused_moe_ar_in.view(self.rows, fused_cols),
+                self.fused_moe_ar_out.view(self.rows, fused_cols),
+            )
+        else:
+            self._reduce(self.local_routed_latent, self.routed_latent)
         launch_triton(
             _rms_norm_kernel,
             self._rms_latent_prog,
@@ -2894,7 +2939,7 @@ class _MTPLane(_MTPCacheWriteLane):
         )
         self.up_proj(self.routed_normed)
 
-        if early_tiered_demand is None:
+        if early_tiered_demand is None and self.fused_moe_ar_in is None:
             self.shared_mlp(self.normed)
             self._reduce(self.shared_scratch.output, self.reduced_shared_out)
 
@@ -2970,6 +3015,7 @@ class PreparedMistral5MTP:
         prefill_compute_logits: bool = True,
         name: str = "mistral5.mtp",
         context: ContextParallel | None = None,
+        fuse_moe_all_reduce: bool = False,
     ) -> None:
         if config.mtp is None:
             raise ValueError("Mistral5Config does not declare an MTP drafter")
@@ -3104,6 +3150,7 @@ class PreparedMistral5MTP:
                 activation_mode=activation_mode,
                 name=lane_name,
                 context=context,
+                fuse_moe_all_reduce=fuse_moe_all_reduce,
             )
         self._decode = self._decode_lanes[decode_caps[-1]]
 
@@ -3145,6 +3192,7 @@ class PreparedMistral5MTP:
                 activation_mode=activation_mode,
                 name=f"{name}.prefill",
                 context=context,
+                fuse_moe_all_reduce=fuse_moe_all_reduce,
             )
 
         shared_absorb_buffers = self._prefill.cache_write_buffers()
