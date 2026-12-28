@@ -117,6 +117,7 @@ from .decoder import (
     DecoderWorkspaces,
     Mistral5Metadata,
     PreparedMistral5Decoder,
+    _needs_rounded_head,
     decoder_gdp_gated_scratch_flags,
     decoder_indexer_q_scratch_flags,
     decoder_needs_tiered_prefill_acc,
@@ -561,6 +562,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.lm_head_quantization.lm_head_quantization
 
     @property
+    def dual_nvfp4_decode(self) -> bool:
+        return bool(self.parameters.dual_nvfp4_decode)
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -676,9 +681,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(
                 f"dense_quantization must be None or 'mxfp8', got {self.dense_quantization!r}"
             )
-        if self.lm_head_quantization not in (None, "bf12"):
+        if self.lm_head_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
             raise ValueError(
-                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
+                f"lm_head_quantization must be None, 'bf12', 'mxfp8', or 'nvfp4', got {self.lm_head_quantization!r}"
+            )
+        if self.dual_nvfp4_decode and self.native_dense_activations:
+            raise ValueError(
+                "--dual-nvfp4-decode is incompatible with --native-dense-activations"
             )
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError(
@@ -1667,10 +1676,12 @@ class _SpeculativeContext:
         mtp_local_window: int | None = None,
         max_conv_batch: int | None = None,
         max_record_slots: int | None = None,
+        prefill_weights: Mistral5Weights | None = None,
     ) -> None:
         device = pool.backing.device
         blocks = int(inputs.page_tables.shape[1])
         self.weights = weights
+        self.prefill_weights = weights if prefill_weights is None else prefill_weights
         self.pool = pool
         self.requests = requests
         self.inputs = inputs
@@ -1836,6 +1847,7 @@ class _SpeculativeContext:
             world_size=weights.shard.world_size,
             logit_rows=max_verify_tokens,
             compute_logits=True,
+            allocate_quantized_lm_head=_needs_rounded_head(weights.lm_head),
             context_parallel=context is not None,
             remote=False if context is None else context.remote,
             gather_logits=not self.vocabulary_parallel,
@@ -2846,6 +2858,9 @@ def _preparation_identities(
     if config.lm_head_quantization is not None:
         tuning_payload["lm_head_quantization"] = config.lm_head_quantization
         forward_namespace["lm_head_quantization"] = config.lm_head_quantization
+    if config.dual_nvfp4_decode:
+        tuning_payload["dual_nvfp4_decode"] = True
+        forward_namespace["dual_nvfp4_decode"] = True
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -3079,6 +3094,13 @@ def prepare_rank(
         release_unused()
         torch.cuda.empty_cache()
 
+        decode_weights = weights
+        decode_projections = ()
+        if config.dual_nvfp4_decode:
+            with transient_storage_context(core_storage):
+                decode_weights, decode_projections = _nvfp4_decode_weights(weights)
+            release_unused()
+            torch.cuda.empty_cache()
         return _prepare_rank_body(
             snapshot,
             config,
@@ -3095,6 +3117,8 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            decode_weights=decode_weights,
+            decode_projections=decode_projections,
         )
     except BaseException:
         cleanup.close()
@@ -3138,6 +3162,80 @@ class _RankCleanup:
             self.tiered.close()
 
 
+def _shared_head_aliases(weights: Mistral5Weights) -> tuple[tuple[str, str], ...]:
+    """Bind the MTP head to the same packed MXFP8 planes as the target head."""
+    if weights.mtp is None or weights.mtp.draft_head is not weights.lm_head:
+        return ()
+    return tuple(
+        (f"weights.mtp.draft_head.weight.{plane}", f"weights.lm_head.weight.{plane}")
+        for plane in ("values", "scale_rows", "scale_mma", "values_tiled")
+        if getattr(weights.lm_head.weight, plane, None) is not None
+    )
+
+
+def _nvfp4_decode_weights(
+    weights: Mistral5Weights,
+) -> tuple[Mistral5Weights, tuple[dict[str, object], ...]]:
+    """Copy block-level MXFP8 projections to NVFP4 for decode and speculative verify only.
+
+    Only converted projections own additional storage. Group them by layer
+    so the export manifest never declares the shared backbone twice.
+    """
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+    from .mlp import UngatedMLPWeights
+    from .weights import GDPWeights, LatentMoEWeights, SparseMQAWeights
+
+    converted: dict[int, object] = {}
+    extra_bytes = 0
+
+    def conv(name, weight):
+        nonlocal extra_bytes
+        if not isinstance(weight, MXFP8LinearWeight):
+            return weight
+        key = id(weight)
+        if key not in converted:
+            converted[key] = nvfp4_draft_projection(weight, rows_per_chunk=1024)
+            converted_weight = layer[name] = converted[key]
+            extra_bytes += sum(
+                int(getattr(converted_weight, name).nbytes)
+                for name in ("values", "scale_mma", "global_scale")
+            )
+        return converted[key]
+
+    def conv_mlp(mlp):
+        if not isinstance(mlp, UngatedMLPWeights):
+            return mlp
+        return replace(mlp, w1=conv("w1", mlp.w1), w2=conv("w2", mlp.w2))
+
+    blocks = []
+    projections = []
+    for block in weights.blocks:
+        layer = {}
+        projections.append(layer)
+        mixer = block.mixer
+        if isinstance(mixer, GDPWeights):
+            mixer = replace(mixer, wqkv_gate=conv("wqkv_gate", mixer.wqkv_gate), wo=conv("wo", mixer.wo))
+        elif isinstance(mixer, SparseMQAWeights):
+            indexer = mixer.indexer
+            if indexer is not None:
+                indexer = replace(indexer, wq_b=conv("wq_b", indexer.wq_b))
+            mixer = replace(
+                mixer, qkv_proj=conv("qkv_proj", mixer.qkv_proj), wo=conv("wo", mixer.wo), indexer=indexer
+            )
+        ffn = block.ffn
+        if isinstance(ffn, UngatedMLPWeights):
+            ffn = conv_mlp(ffn)
+        elif isinstance(ffn, LatentMoEWeights):
+            ffn = replace(ffn, shared_experts=conv_mlp(ffn.shared_experts))
+        blocks.append(replace(block, mixer=mixer, ffn=ffn))
+    return replace(
+        weights,
+        blocks=tuple(blocks),
+        allocated_bytes=weights.allocated_bytes + extra_bytes,
+    ), tuple(projections)
+
+
 def _prepare_rank_body(
     snapshot: Path,
     config: PreparationConfig,
@@ -3155,7 +3253,11 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    decode_weights: Mistral5Weights | None = None,
+    decode_projections: tuple[dict[str, object], ...] = (),
 ) -> PreparedModel:
+    if decode_weights is None:
+        decode_weights = weights
     with phase(progress, "Allocate model state and collectives"):
         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
         if has_global_kv_tap:
@@ -3393,7 +3495,7 @@ def _prepare_rank_body(
                 max((b for en, b, w, _ in config.mixed_shapes if en and w > 1), default=1),
             )
             spec_ctx = _SpeculativeContext(
-                weights,
+                decode_weights,
                 pool,
                 requests,
                 inputs,
@@ -3421,6 +3523,7 @@ def _prepare_rank_body(
                 mtp_local_window=config.mtp_local_window,
                 max_conv_batch=max_conv_batch,
                 max_record_slots=max(max_verify_tokens, mixed_spec_records),
+                prefill_weights=weights,
             )
             if has_paged_mtp:
                 assert spec_ctx.draft_tables is not None
@@ -3611,6 +3714,7 @@ def _prepare_rank_body(
             world_size=shard.world_size,
             logit_rows=shared_logit_rows,
             full_logit_rows=shared_full_logit_rows,
+            allocate_quantized_lm_head=_needs_rounded_head(weights.lm_head),
             compute_logits=True,
             context_parallel=context is not None,
             remote=False if context is None else context.remote,
@@ -3814,7 +3918,7 @@ def _prepare_rank_body(
                         steering=has_steering,
                     )
                     decoder = PreparedMistral5Decoder(
-                        weights,
+                        decode_weights,
                         pool,
                         meta,
                         mode="decode",
@@ -4009,6 +4113,14 @@ def _prepare_rank_body(
                     )
 
         resume_weights = _ResumeWeights(shard=weights.shard, head=weights.lm_head)
+        resume_rounded = None
+        if model_cfg.unemb_logits_in_fp32 and _needs_rounded_head(weights.lm_head):
+            resume_rounded = torch.empty(
+                (max(config.batch_capacities), weights.lm_head.out_features),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            zero_scratch_tensors.append(resume_rounded)
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             for b_cap in config.batch_capacities:
@@ -4029,6 +4141,7 @@ def _prepare_rank_body(
                     name=name,
                     logits_dtype=torch.float32 if model_cfg.unemb_logits_in_fp32 else torch.bfloat16,
                     workspace=workspaces.main,
+                    rounded=None if resume_rounded is None else resume_rounded[:b_cap],
                     grammar_delivery=grammar_delivery,
                 )
                 add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask", *steer_field), enabled=enabled)
@@ -4190,7 +4303,7 @@ def _prepare_rank_body(
         )
 
     free, total = torch.cuda.mem_get_info(device)
-    weights_bytes = weights.allocated_bytes + (0 if vision_weights is None else vision_weights.allocated_bytes)
+    weights_bytes = decode_weights.allocated_bytes + (0 if vision_weights is None else vision_weights.allocated_bytes)
     mapped_host_bytes = weights.mapped_host_bytes + (0 if vision_weights is None else vision_weights.mapped_host_bytes)
     memory = {
         "rank": rank,
@@ -4235,6 +4348,8 @@ def _prepare_rank_body(
         weight_components["weights.mtp"] = "mtp"
     if weights.steering is not None:
         weight_components["weights.steering"] = "steering"
+    if decode_projections:
+        weight_roots["decode"] = {"blocks": decode_projections}
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
@@ -4242,6 +4357,7 @@ def _prepare_rank_body(
         weight_roots,
         components=weight_components,
         layers=("blocks",),
+        aliases=_shared_head_aliases(weights),
     )
 
     zero_tensors: list[torch.Tensor] = [
@@ -4295,6 +4411,7 @@ def _prepare_rank_body(
         **tiered_export,
         resources=(
             weights,
+            *((decode_weights,) if decode_projections else ()),
             vision_weights,
             pool,
             requests,

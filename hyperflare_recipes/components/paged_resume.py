@@ -37,6 +37,7 @@ class PreparedResume:
         activation_mode="a16",
         logits_dtype=torch.bfloat16,
         workspace=None,
+        rounded=None,
         grammar_delivery=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
@@ -76,6 +77,7 @@ class PreparedResume:
             name=name + ".head",
             activation_mode=activation_mode,
             workspace=workspace,
+            rounded=rounded,
         ).functional(session=session)
         args = (
             requests,

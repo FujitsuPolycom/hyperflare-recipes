@@ -24,6 +24,7 @@ from hyperflare_recipes.recipes.mistral5.decoder import (
     DecoderWorkspaces,
     Mistral5Metadata,
     PreparedMistral5Decoder,
+    decoder_gdp_gated_scratch_flags,
 )
 from hyperflare_recipes.recipes.mistral5.gdp import (
     GDPMetadata,
@@ -908,10 +909,28 @@ def test_prepared_decoder_mixed_parity_and_cudagraph_cuda(decode_mode: str) -> N
     _cleanup_cuda()
 
 
-def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda() -> None:
+@pytest.mark.parametrize("dual", [False, True])
+def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda(dual: bool) -> None:
+    from dataclasses import replace
+    from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _decoder_scratch_tensors, _nvfp4_decode_weights
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+
     device = _cuda_device()
     cfg = _synthetic_mistral5_config(include_mtp=True)
-    weights = _synthetic_mistral5_weights(cfg, device, quantize_gdp_mxfp8=False, include_mtp=True, seed=53)
+    weights = _synthetic_mistral5_weights(cfg, device, quantize_gdp_mxfp8=dual, include_mtp=True, seed=53)
+    if dual:
+        weights = replace(weights, lm_head=mxfp8_draft_head(weights.lm_head))
+        decode_weights, projections = _nvfp4_decode_weights(weights)
+        declared = declare_weights(
+            {"weights": weights, "decode": {"blocks": projections}},
+            components={"weights.lm_head": "lm_head"}, layers=("blocks",),
+        )
+        views = [tensor for name, _, tensor, _, _ in declared_views(declared) if name.startswith("decode.")]
+        assert views and len({t.data_ptr() for t in views}) == len(views)
+        assert sum(t.nbytes for t in views) == decode_weights.allocated_bytes - weights.allocated_bytes
+    else:
+        decode_weights = weights
 
     batch, width, prefill, blocks = 4, 4, 64, 8
     tokens_w4 = mixed_token_capacity(batch, width, prefill)
@@ -937,7 +956,7 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda() -> None:
         ws = DecoderWorkspaces.create(device, stream_overlap=False)
         session.register_scratch(ws.main)
         spec_ctx = _SpeculativeContext(
-            weights,
+            decode_weights,
             pool,
             requests,
             inputs,
@@ -958,9 +977,19 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda() -> None:
             stream_overlap=False,
             max_conv_batch=batch,
             max_record_slots=batch * width,
+            prefill_weights=weights,
+        )
+        gdp_mx, gdp_bf16 = decoder_gdp_gated_scratch_flags(
+            weights,
+            mixed_token_capacity(batch, 1, prefill),
+            tokens_w4,
+            activation_mode="auto",
+            session=session,
+            device=device,
         )
         shared_scratch = DecoderScratch.allocate(
-            tokens_w4, cfg, device, logit_rows=mixed_sample_rows(batch, width)
+            tokens_w4, cfg, device, logit_rows=mixed_sample_rows(batch, width),
+            allocate_quantized_lm_head=dual, include_mxfp8_gdp_gated=gdp_mx, include_bf16_gdp_gated=gdp_bf16,
         )
         shared_gdp_scratch = MixedGDPScratch.allocate(prefill, batch * width, cfg.gdp, device)
         shared_mtp_scratch = MixedPromptMTPScratch.allocate(prefill, batch, cfg.dim, device)
@@ -1010,6 +1039,15 @@ def test_mixed_w1_and_speculative_round_cudagraph_isolation_cuda() -> None:
             indexer_supertile_k=0,
             shared_token_page_table=shared_tpt,
         )
+        if dual:
+            assert w4_round.mixed_decoder.weights is weights
+            assert spec_ctx.weights is decode_weights
+            assert shared_scratch.gdp.gated is None
+            assert shared_scratch.gdp.gated_mx is not None
+            rounded = shared_scratch.quantized_lm_head_rounded
+            assert rounded is not None
+            assert any(t is rounded for t in _decoder_scratch_tensors(shared_scratch))
+            assert w4_round.mixed_decoder.scratch.quantized_lm_head_rounded.data_ptr() == rounded.data_ptr()
         assert w1_round.disposable_tensors() == ()
         assert len(w4_round.disposable_tensors()) == 1
         session.tune(show_progress=False)

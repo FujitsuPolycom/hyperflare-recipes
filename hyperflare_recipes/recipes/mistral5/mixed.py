@@ -974,7 +974,7 @@ class PreparedMixedSpeculativeRound:
         device = ctx.pool.backing.device
         blocks = int(ctx.inputs.page_tables.shape[1])
         vocab = ctx.requests.vocab_size
-        cfg = ctx.weights.config
+        cfg = ctx.prefill_weights.config
         self.local_vocab = cfg.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
         has_steering = ctx.inputs.steering_scales is not None
 
@@ -1006,7 +1006,7 @@ class PreparedMixedSpeculativeRound:
             packing=self.packing,
         )
         self.mixed_decoder = PreparedMistral5Decoder(
-            ctx.weights,
+            ctx.prefill_weights,
             ctx.pool,
             self.mixed_metadata,
             mode="mixed",
