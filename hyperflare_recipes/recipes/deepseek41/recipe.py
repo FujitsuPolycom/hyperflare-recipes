@@ -268,6 +268,20 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"resident max concurrency {v}" if v is not None else None,
         in_dict=False,
     )
+    roce_ring_prefer_ring2: bool = param(
+        False,
+        flag="--roce-ring-prefer-ring2",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="on 4-rank closed RoCE rings (--roce-ring), bypass fused RoCE one-shot mHC "
+             "all-reduce (KIND_ONESHOT) for payloads >= 64 KiB (>= 7 tokens at H=5120 BF16) "
+             "so they use 1-hop RoceRing2AllReduceLaunch (KIND_RING2_STEP1/2) plus SplitLaggedMHC "
+             "while keeping smaller 1-6 token payloads on fused KIND_ONESHOT",
+        status_label=lambda v: "RoCE ring2 mHC all-reduce" if v else None,
+        in_dict=False,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -322,6 +336,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if type(self.roce_ring_prefer_ring2) is not bool:
+            raise TypeError("roce_ring_prefer_ring2 must be a boolean")
         validate_dcp_degree(self.dcp_degree, allow_none=True)
         if self.resident_max_concurrency is not None and (
             isinstance(self.resident_max_concurrency, bool)
@@ -461,6 +477,7 @@ class DeepSeek41Parameters(RecipeParameters):
             dcp_degree=self.dcp_degree,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+            roce_ring_prefer_ring2=self.roce_ring_prefer_ring2,
         )
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:

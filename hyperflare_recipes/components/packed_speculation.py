@@ -335,6 +335,11 @@ class PreparedPackedSpeculativeRound:
             else default_fuse_decode_prologue
         )
         self.on_tokens_ready = on_tokens_ready
+        self.draft_prefetch = (
+            o.prepare_draft_prefetch(b, s.width, name=name)
+            if callable(getattr(o, "prepare_draft_prefetch", None))
+            else None
+        )
         can_defer_early_prefetch = callable(getattr(s, "run_deferred_early_embed_prefetch", None))
         if can_defer_early_prefetch:
             prefetcher = getattr(s, "_early_embed_prefetcher", _MISSING)
@@ -531,6 +536,18 @@ class PreparedPackedSpeculativeRound:
             proposal = s.propose(advance_rng=False, probabilities=probabilities, defer_early_embed_prefetch=True)
         else:
             proposal = s.propose(advance_rng=False, probabilities=probabilities)
+        if self.draft_prefetch is not None:
+            safe_slots = slots.clamp(0, o.requests.capacity - 1)
+            states = torch.where(
+                proposal.active, o.inputs.request_state_rows[safe_slots, 0], 0
+            ).to(torch.int64)
+            self.draft_prefetch(
+                proposal.candidates,
+                proposal.active,
+                proposal.valid,
+                proposal.before,
+                states,
+            )
         s.commit_draft_rng(proposal=proposal)
         tokens_hook = getattr(self, "on_tokens_ready", None) if on_tokens_ready is None else on_tokens_ready
         if tokens_hook is not None:

@@ -524,6 +524,9 @@ class DecodeFusionPolicy:
 
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
+    # Opt-in 4-rank closed RoCE ring ablation: decline fused one-shot mHC all-reduce for
+    # payloads >= 64 KiB (>= 7 tokens at H=5120 BF16) so they use 1-hop RoceRing2AllReduceLaunch + SplitLaggedMHC.
+    roce_ring_prefer_ring2: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "engram_side_layers", frozenset(self.engram_side_layers))
@@ -861,6 +864,7 @@ class DeepSeek41TP3Policy:
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
+        roce_ring_prefer_ring2: bool = False,
     ) -> "DeepSeek41TP3Policy":
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
@@ -1251,6 +1255,7 @@ class DeepSeek41TP3Policy:
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
                 roce_l2_prefetch=True,
+                roce_ring_prefer_ring2=bool(roce_ring_prefer_ring2),
             )
             return cls(
                 world_size=world,
@@ -1500,6 +1505,7 @@ class DeepSeek41TP3Policy:
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
+            roce_ring_prefer_ring2=bool(roce_ring_prefer_ring2),
         )
         return cls(
             world_size=world,

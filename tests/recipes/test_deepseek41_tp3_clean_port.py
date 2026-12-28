@@ -342,6 +342,7 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
 
     assert p4.staged_compile is False
     assert p4.prefill_dma is False
+    assert p4.engram_chunk_rows == 0
     assert p4.engram_no_readiness_barrier is True
     assert p4.engram_lookup_mode == "vec4"
     assert p4.index_side_prefill is True
@@ -378,8 +379,9 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert d4.logprob_single_exchange is True
     assert d4.single_row_commit is True
     assert d4.roce_l2_prefetch is True
+    assert d4.roce_ring_prefer_ring2 is False
 
-    # SM121 RoCE TP=3 resolves the same resident RoCE L2 prefetch decode policy.
+    # SM121 RoCE TP=3 resolves the same resident RoCE L2 prefetch decode policy with unchunked Engram.
     pol_tp3 = DeepSeek41TP3Policy.resolve(
         world_size=3,
         prefill_chunk_size=4096,
@@ -388,12 +390,18 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
         is_sm121=True,
         is_roce=True,
     )
+    assert pol_tp3.prefill.engram_chunk_rows == 0
     assert pol_tp3.decode.a16_qkv is True
     assert pol_tp3.decode.hoist_decode_l1_engram is False
     assert pol_tp3.decode.draft_head_auto_act is True
     assert pol_tp3.decode.roce_l2_prefetch is True
+    assert pol_tp3.decode.roce_ring_prefer_ring2 is False
     assert pol_tp3.has_non_legacy_target_weight_layout() is False
     assert pol_tp3.has_non_legacy_draft_weight_layout() is False
+
+    # Sibling topologies keep their existing engram_chunk_rows defaults.
+    assert DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=16384).prefill.engram_chunk_rows == 0
+    assert DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432).prefill.engram_chunk_rows == 768
 
     # Without DSpark Markov: context_side_stream is disabled while roce_l2_prefetch stays active.
     pol_tp4_no_draft = DeepSeek41TP3Policy.resolve(
@@ -472,6 +480,206 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
         is_sm121=True,
     )
     assert cfg_sm121_roce.policy.decode.roce_l2_prefetch is True
+    assert cfg_sm121_roce.policy.prefill.engram_chunk_rows == 0
+
+
+def test_roce_sm121_32k_tp4_ladder_candidates_engram_partial_and_ring2_cli():
+    """Unmocked 4-Spark TP4 32K readiness: 1024-aligned ladder, 128 MiB candidates cap, RoCE partial trim, and CLI toggle."""
+    from dataclasses import fields
+
+    from ignition.components import roce
+    from ignition.parameters import ParameterContext, SpeculationParameters
+    from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        PreparationConfig,
+        _prefill_engram_partial_rows,
+    )
+    from hyperflare_recipes.recipes.deepseek41.decoder import Scratch
+    from hyperflare_recipes.recipes.deepseek41.engram import EngramScratch
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+
+    class _NoopPool:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def release_backing(self):
+            pass
+
+    def _engram_nbytes(es: EngramScratch) -> int:
+        return sum(getattr(es, f.name).numel() * getattr(es, f.name).element_size() for f in fields(es))
+
+    def _stub_roce_rt(world: int, pipe_tokens: int):
+        rt = object.__new__(roce.AllReduce)
+        rt.world_size = world
+        rt.rank = 0
+        rt.pipe_bytes = pipe_tokens * 5120 * 2
+        return rt
+
+    sm121 = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, integrated=True)
+    spec = SpeculationParameters(
+        method="dspark",
+        draft_tokens=7,
+        max_draft_tokens=7,
+        token_capacity=128,
+        packed_verification=True,
+        draft_prefix_selection="gpu",
+        graph_budget=64,
+    )
+    for packed_prefill, expected_partial_rows in ((False, 512), (True, 2048)):
+        params = DeepSeek41Parameters(
+            max_concurrency=32,
+            max_concurrency_limit=64,
+            prefill_chunk=32768,
+            row_shard_prefill=True,
+            packed_prefill=packed_prefill,
+            vocabulary_parallel_sampling=True,
+            multi_host=True,
+            roce_ring=True,
+            speculation=spec,
+        )
+        cfg = PreparationConfig(
+            parameters=params,
+            devices=(0, 0, 0, 0),
+            hosts=("spark-0", "spark-1", "spark-2", "spark-3"),
+            is_sm121=True,
+        )
+        pol = cfg.policy
+        assert pol is not None
+        assert pol.memory.share_engram_residual is True
+        assert pol.memory.scratch_pool_split == 8
+        assert pol.prefill.engram_chunk_rows == 0
+        assert pol.decode.roce_ring_prefer_ring2 is False
+
+        # Exact 1024-aligned ladder ending at 32768.
+        expected_ladder = (256, 512, 1024, 2048, 4096, 8192, 16384, 24576, 32768)
+        assert cfg.prefill_capacities == expected_ladder
+        assert all(cap % 1024 == 0 for cap in cfg.prefill_capacities if cap >= 1024)
+        assert cfg.prefill_capacities[-1] == 32768
+
+        # Paired prefill32768 + terminal_prefill32768 via terminal_prefill_capacities.
+        term_caps = terminal_prefill_capacities(cfg.prefill_capacities, has_terminal_op=True)
+        assert 32768 in term_caps
+        assert term_caps == (512, 1024, 2048, 4096, 8192, 16384, 24576, 32768)
+
+        # attn.candidates stays capped at 128 MiB ([2048, 16384] int32) for packed_prefill=True,
+        # and 8 MiB ([128, 16384] int32) for packed_prefill=False.
+        expected_cand_tokens = 2048 if packed_prefill else 128
+        candidate_tokens = max(min(cfg.prefill_chunk_size, 128), cfg.packed_prefill_max_tokens)
+        assert candidate_tokens == expected_cand_tokens
+
+        partial_rows = _prefill_engram_partial_rows(
+            cfg,
+            world_size=4,
+            prefill_collective=_stub_roce_rt(4, 32768),
+            prefill_ar_capable=True,
+            prefill_half_slot_ar=False,
+            prefill_ar_max_bytes=0,
+            packed_max_tokens=cfg.packed_prefill_max_tokens,
+            load_engram_full=True,
+            decoder_start=15,
+        )
+        assert partial_rows == expected_partial_rows
+
+        split_pools = tuple(_NoopPool() for _ in range(pol.memory.scratch_pool_split))
+        scratch_trimmed = Scratch.allocate(
+            32768,
+            cfg.packed_prefill_max_batch,
+            4,
+            "meta",
+            candidate_tokens=candidate_tokens,
+            engram_chunk_rows=pol.prefill.engram_chunk_rows,
+            share_engram_residual=pol.memory.share_engram_residual,
+            engram_partial_rows=partial_rows,
+            split_pools=split_pools,
+        )
+        assert scratch_trimmed.attention.candidates.shape == (expected_cand_tokens, 16384)
+        assert scratch_trimmed.attention.candidates.dtype == torch.int32
+        if packed_prefill:
+            assert (
+                scratch_trimmed.attention.candidates.numel()
+                * scratch_trimmed.attention.candidates.element_size()
+                == (128 << 20)
+            )
+        assert scratch_trimmed.engram_residual is scratch_trimmed.ffn_hc.residual
+        assert scratch_trimmed.engram_residual is not scratch_trimmed.residual
+        assert scratch_trimmed.engram.partial.shape == (expected_partial_rows, 25600)
+        assert scratch_trimmed.engram.projected.shape == (32768, 25600)
+        assert scratch_trimmed.rows(256, 1).engram.partial.shape == (256, 25600)
+        assert scratch_trimmed.rows(512, 1).engram.partial.shape == (512, 25600)
+
+    # TP3 RoCE indivisible capacities (1024..16384 not divisible by 3*128=384) must NOT trim partial.
+    tp3_cfg = PreparationConfig(
+        parameters=DeepSeek41Parameters(
+            prefill_chunk=16384,
+            row_shard_prefill=True,
+            packed_prefill=False,
+            multi_host=True,
+            roce_ring=True,
+            speculation=spec,
+        ),
+        devices=(0, 0, 0),
+        hosts=("spark-0", "spark-1", "spark-2"),
+        is_sm121=True,
+    )
+    assert (
+        _prefill_engram_partial_rows(
+            tp3_cfg,
+            world_size=3,
+            prefill_collective=_stub_roce_rt(3, 16384),
+            prefill_ar_capable=True,
+            prefill_half_slot_ar=False,
+            prefill_ar_max_bytes=0,
+            packed_max_tokens=0,
+            load_engram_full=True,
+            decoder_start=15,
+        )
+        is None
+    )
+
+    # Exact static dead-partial RAM reclaimed per rank under RoCE --row-shard-prefill (TP4).
+    es_16k_full = EngramScratch.allocate(16384, "meta", world=4)
+    es_16k_512 = EngramScratch.allocate(16384, "meta", world=4, partial_rows=512)
+    es_16k_2k = EngramScratch.allocate(16384, "meta", world=4, partial_rows=2048)
+    assert _engram_nbytes(es_16k_full) - _engram_nbytes(es_16k_512) == (775 << 20)
+    assert _engram_nbytes(es_16k_full) - _engram_nbytes(es_16k_2k) == (700 << 20)
+
+    es_32k_full = EngramScratch.allocate(32768, "meta", world=4)
+    es_32k_512 = EngramScratch.allocate(32768, "meta", world=4, partial_rows=512)
+    es_32k_2k = EngramScratch.allocate(32768, "meta", world=4, partial_rows=2048)
+    save_32k_512 = _engram_nbytes(es_32k_full) - _engram_nbytes(es_32k_512)
+    assert save_32k_512 == (1575 << 20)
+    assert round(save_32k_512 / (1 << 30), 2) == 1.54
+    assert _engram_nbytes(es_32k_full) - _engram_nbytes(es_32k_2k) == (1500 << 20)
+
+    # Opt-in --roce-ring-prefer-ring2 propagates through DeepSeek41Parameters and PreparationConfig
+    # without changing weight layout fingerprints.
+    ring_base_params = replace(
+        RECIPE.parameters,
+        prefill_chunk=32768,
+        multi_host=True,
+        roce_ring=True,
+        vocabulary_parallel_sampling=True,
+    )
+    ring_ab_params = replace(ring_base_params, roce_ring_prefer_ring2=True)
+    ctx4 = ParameterContext(world_size=4, gpus=(sm121,) * 4)
+    pol_default = ring_base_params.resolve_policy(ctx4)
+    pol_ring2 = ring_ab_params.resolve_policy(ctx4)
+    assert pol_default.decode.roce_ring_prefer_ring2 is False
+    assert pol_ring2.decode.roce_ring_prefer_ring2 is True
+    assert pol_default.target_weight_layout_fingerprint() == pol_ring2.target_weight_layout_fingerprint()
+    assert pol_default.draft_weight_layout_fingerprint() == pol_ring2.draft_weight_layout_fingerprint()
+    cfg_ring2 = PreparationConfig(
+        parameters=ring_ab_params,
+        devices=(0, 0, 0, 0),
+        hosts=("spark-0", "spark-1", "spark-2", "spark-3"),
+        is_sm121=True,
+    )
+    assert cfg_ring2.policy.decode.roce_ring_prefer_ring2 is True
+    with pytest.raises(TypeError, match="roce_ring_prefer_ring2 must be a boolean"):
+        replace(ring_base_params, roce_ring_prefer_ring2=1)  # type: ignore[arg-type]
 
 
 def test_recipe_planning_manifest_and_prepare_policy_parity(monkeypatch, tmp_path):

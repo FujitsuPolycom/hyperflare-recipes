@@ -60,7 +60,13 @@ def _supports_compact_heads() -> bool:
 
 
 def _supports_advisory_prefetch() -> bool:
-    return hasattr(PreparedEngramRequests, "publish_lookahead")
+    return hasattr(PreparedEngramRequests, "publish_lookahead") or hasattr(
+        PreparedEngramRequests, "publish_draft_prefetch"
+    )
+
+
+def _supports_draft_prefetch() -> bool:
+    return hasattr(PreparedEngramRequests, "publish_draft_prefetch")
 
 
 def _b12x_engram_mix_blocks4_fn():
@@ -488,6 +494,23 @@ class Tables:
                 for partition in (self.partition(ordinal, self.shard.rank),)
             ],
         }
+
+    def prepare_draft_prefetch(self, batch, width, pool, *, session, name, layers=(1,)):
+        """Prepare draft-time advisory Engram prefetch for speculative verification, or None if unsupported."""
+        if not _supports_draft_prefetch() or not self.prefetch_mailboxes:
+            return None
+        if batch < 1 or width < 1:
+            return None
+        prefetch = PreparedDraftTablePrefetch(
+            self,
+            batch,
+            width,
+            pool,
+            session=session,
+            name=name,
+            layers=layers,
+        )
+        return prefetch if prefetch.operations else None
 
     def partition(self, ordinal, rank):
         return EmbeddingHeadPartition.for_rank(
@@ -1176,6 +1199,108 @@ class PreparedTableRequests:
         save_hidden(history, self.pool.region("engram_history"), m.state_rows, counts > 0)
 
 
+class PreparedDraftTablePrefetch:
+    """Hash ``[batch, width]`` speculative candidates into ``engram_*_prefetch`` before verification."""
+
+    def __init__(self, tables, batch, width, pool, *, session, name, layers=(1,)):
+        if not _supports_draft_prefetch():
+            raise RuntimeError(
+                "PreparedEngramRequests.publish_draft_prefetch is unavailable in this ignition installation"
+            )
+        if batch < 1 or width < 1:
+            raise ValueError("draft Engram prefetch requires positive batch and width")
+        self.pool = pool
+        self.token_map = tables.device_token_map
+        self.batch = int(batch)
+        self.width = int(width)
+        device = self.token_map.device
+        tokens = self.batch * self.width
+        init_tokens = torch.zeros(tokens, dtype=torch.int64, device=device)
+        init_starts = torch.arange(0, (self.batch + 1) * self.width, self.width, dtype=torch.int32, device=device)
+        init_history = torch.zeros((self.batch, 3), dtype=torch.int64, device=device)
+        init_counts = torch.tensor([tokens, self.batch], dtype=torch.int32, device=device)
+        target_layers = tuple(tables.inputs.keys()) if layers is None else tuple(layers)
+        req_params = inspect.signature(PreparedEngramRequests.__init__).parameters
+        shared_token_map = tables.device_token_map if getattr(tables, "share_token_map", False) else None
+        ops = []
+        selected_layers = []
+        seen_mailboxes: set[tuple[int, int]] = set()
+        for ordinal, (layer, inputs) in enumerate(tables.inputs.items()):
+            if layer not in target_layers or layer not in tables.prefetch_mailboxes:
+                continue
+            max_staged_tokens, staged_heads = inputs.hashes.shape
+            if tokens > max_staged_tokens:
+                raise ValueError(
+                    f"draft Engram prefetch requires {tokens} tokens (batch={self.batch} * width={self.width}), "
+                    f"exceeding staged Engram capacity {max_staged_tokens}"
+                )
+            prefetch_handle = tables.prefetch_mailboxes[layer]
+            prefetch_mailbox = (
+                prefetch_handle.device_view if hasattr(prefetch_handle, "device_view") else prefetch_handle
+            )
+            required_slots = tokens * staged_heads + 2
+            if prefetch_mailbox.ndim != 1 or prefetch_mailbox.shape[0] < required_slots:
+                raise ValueError(
+                    f"engram_{layer}_prefetch mailbox has {prefetch_mailbox.numel()} slots, "
+                    f"requiring at least {required_slots} for {tokens}x{staged_heads} draft prefetch"
+                )
+            mb_key = (prefetch_mailbox.data_ptr(), prefetch_mailbox.numel())
+            if mb_key in seen_mailboxes:
+                raise ValueError(f"duplicate prefetch mailbox detected for Engram layer {layer}")
+            seen_mailboxes.add(mb_key)
+            req_handle = tables.mailboxes[layer]
+            req_mailbox = req_handle.device_view if hasattr(req_handle, "device_view") else req_handle
+            extra = (
+                {"head_indices": tables.partition(ordinal, tables.shard.rank).heads}
+                if staged_heads < 24
+                else {}
+            )
+            if shared_token_map is not None and "shared_token_map" in req_params:
+                extra["shared_token_map"] = shared_token_map
+            row_mapping = None if not tables.row_mapping else tables.row_mapping.get(layer)
+            op = PreparedEngramRequests(
+                inputs,
+                init_tokens,
+                init_starts,
+                init_history,
+                init_counts,
+                req_mailbox,
+                tables.sequence,
+                layer=layer,
+                token_map=tables.token_map,
+                geometry=tables.geometry,
+                session=session,
+                name=f"{name}.prefetch.{layer}",
+                row_mapping=row_mapping,
+                **extra,
+            ).functional()
+            ops.append((op, prefetch_mailbox))
+            selected_layers.append(layer)
+        self.layers = tuple(selected_layers)
+        self.operations = tuple(ops)
+
+    def __call__(self, candidates, active, valid, starts_pos, state_rows):
+        if not self.operations:
+            return
+        if candidates.ndim != 2 or tuple(candidates.shape) != (self.batch, self.width):
+            raise ValueError(
+                f"draft Engram prefetch expected candidates shape ({self.batch}, {self.width}), "
+                f"got {tuple(candidates.shape)}"
+            )
+        raw_history = torch.empty((state_rows.numel(), 3), dtype=torch.int64, device=state_rows.device)
+        gather_rows(self.pool.region("engram_history"), state_rows, raw_history)
+        columns = torch.arange(3, device=state_rows.device)
+        raw = torch.where(columns >= 3 - starts_pos[:, None].long(), raw_history, 2)
+        text = (raw >= 0) & (raw < self.token_map.numel())
+        history = torch.where(text, self.token_map[raw.clamp(0, self.token_map.numel() - 1)], -1)
+        # Slot 0 (pending token) is live when active; draft slots 1..width-1 are live when active & valid.
+        token_mask = torch.cat((active[:, None], active[:, None] & valid), dim=1)
+        for op, mailbox in self.operations:
+            op.publish_draft_prefetch(
+                candidates, None, history, None, mailbox, token_mask=token_mask,
+            )
+
+
 @dataclass(frozen=True)
 class EngramScratch:
     """Intermediate lookup and projection storage for serialized Engram layers."""
@@ -1187,12 +1312,24 @@ class EngramScratch:
     projected: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, device, *, world=1, chunk_rows=0, full_projection=False, needs_gathered=True):
+    def allocate(
+        cls,
+        tokens,
+        device,
+        *,
+        world=1,
+        chunk_rows=0,
+        full_projection=False,
+        partial_rows=None,
+        needs_gathered=True,
+    ):
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
 
         if type(chunk_rows) is not int or chunk_rows < 0:
             raise ValueError("Engram chunk rows must be a non-negative integer")
+        if partial_rows is not None and (type(partial_rows) is not int or partial_rows < 0):
+            raise ValueError("Engram partial rows must be a non-negative integer")
         rows = min(tokens, chunk_rows) if chunk_rows else tokens
         if needs_gathered or world == 1:
             gathered = zeros((tokens, 6144), torch.bfloat16)
@@ -1200,8 +1337,13 @@ class EngramScratch:
         else:
             gathered = zeros((tokens, 0), torch.bfloat16)
             local = zeros((rows, 6144 // world), torch.bfloat16)
-        partial_rows = min(rows, 512) if (full_projection and world > 1 and not chunk_rows) else rows
-        partial = zeros((partial_rows, 25600), torch.bfloat16)
+        if world > 1 and not chunk_rows and partial_rows is not None:
+            alloc_partial_rows = min(rows, max(partial_rows, 1))
+        elif full_projection and world > 1 and not chunk_rows:
+            alloc_partial_rows = min(rows, 512)
+        else:
+            alloc_partial_rows = rows
+        partial = zeros((alloc_partial_rows, 25600), torch.bfloat16)
         projected = partial if world == 1 else zeros((rows, 25600), torch.bfloat16)
         return cls(zeros(tokens, torch.bool), gathered, local, partial, projected)
 

@@ -126,6 +126,13 @@ class SpeculativePreparation:
         """Return the sampling all-gather channel matching ``summary_words`` FP32 words per rank."""
         return self.verification_sampling_runtimes.get(summary_words, self.sampling_runtime)
 
+    def prepare_draft_prefetch(self, batch: int, width: int, *, name: str, layers=(1,)):
+        """Prepare model-specific draft-time Engram table prefetch when supported, else None."""
+        factory = getattr(self.tables, "prepare_draft_prefetch", None)
+        if not callable(factory):
+            return None
+        return factory(batch, width, self.pool, session=self.session, name=name, layers=layers)
+
     def release_examples(self):
         self.scratch = self.draft_scratch = None
 

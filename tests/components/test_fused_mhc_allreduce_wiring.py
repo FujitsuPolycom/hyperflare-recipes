@@ -3471,3 +3471,227 @@ def test_concurrent_shared_expert_release_preinit_rejects_split_down():
         with pytest.raises(ValueError, match="release_preinit cannot be used"):
             owner.release_preinit(pending, dummy_out)
 
+
+def test_roce_ring_prefer_ring2_toggle_controls_fused_mhc_selection_and_decoder_fallback(monkeypatch):
+    """Opt-in prefer_roce_ring2 bypasses KIND_ONESHOT fused mHC on 4-rank closed rings while defaulting to fused."""
+    from b12x.norm import mhc as _split_lagged
+    from hyperflare_recipes.components import mhc_overlap
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
+        DecodeFusionPolicy,
+        DeepSeek41TP3Policy,
+    )
+
+    hidden = 5120
+    weights = _make_mhc_weights(hidden, torch.bfloat16, seed=314)
+    rt_ring4 = _make_live_roce_runtime(world_size=4, rank=0, ring=True, ring_open=False, device="cpu")
+    rt_switched4 = _make_live_roce_runtime(world_size=4, rank=0, ring=False, ring_open=False, device="cpu")
+    rt_chain4 = _make_live_roce_runtime(world_size=4, rank=0, ring=False, ring_open=True, device="cpu")
+    rt_ring3 = _make_live_roce_runtime(world_size=3, rank=0, ring=True, ring_open=False, device="cpu")
+
+    # 1. Default prefer_roce_ring2=False preserves KIND_ONESHOT fused mHC selection for 1..25 tokens.
+    #    With prefer_roce_ring2=True on a 4-rank closed ring, payloads < 64 KiB (1..6 tokens at H=5120 BF16,
+    #    e.g. 4 tokens = 40 KiB) stay on fused oneshot_mhc while payloads >= 64 KiB (>= 7 tokens, e.g.
+    #    8 tokens = 80 KiB) route to 1-hop RoceRing2AllReduceLaunch + SplitLaggedMHC.
+    for tokens in (1, 4, 6):
+        assert tokens * hidden * 2 < mhc_overlap._ROCE_RING2_PREFER_MIN_BYTES
+        assert roce_supports_mhc_post_y_norm(rt_ring4, tokens, hidden, torch.bfloat16) is True
+        assert supports_fused_mhc_allreduce(rt_ring4, tokens, hidden, torch.bfloat16) is True
+        assert PreparedFusedMhcAllReducePostYNorm.fits(rt_ring4, tokens, hidden, torch.bfloat16) is True
+
+        assert roce_supports_mhc_post_y_norm(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is True
+        assert supports_fused_mhc_allreduce(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is True
+        assert PreparedFusedMhcAllReducePostYNorm.fits(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is True
+
+    for tokens in (7, 8, 16, 25):
+        assert tokens * hidden * 2 >= mhc_overlap._ROCE_RING2_PREFER_MIN_BYTES
+        assert roce_supports_mhc_post_y_norm(rt_ring4, tokens, hidden, torch.bfloat16) is True
+        assert supports_fused_mhc_allreduce(rt_ring4, tokens, hidden, torch.bfloat16) is True
+        assert PreparedFusedMhcAllReducePostYNorm.fits(rt_ring4, tokens, hidden, torch.bfloat16) is True
+
+        assert roce_supports_mhc_post_y_norm(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is False
+        assert supports_fused_mhc_allreduce(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is False
+        assert PreparedFusedMhcAllReducePostYNorm.fits(
+            rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is False
+
+    # 2. Constructor rejects 4-rank closed ring when prefer_roce_ring2=True.
+    tokens = 8
+    x = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    res = torch.zeros((tokens, 4, hidden), dtype=torch.bfloat16)
+    pp = torch.zeros((tokens, 4), dtype=torch.float32)
+    pc = torch.zeros((tokens, 4, 4), dtype=torch.float32)
+    with pytest.raises(ValueError, match="runtime, geometry, or fused kernel support is unavailable"):
+        PreparedFusedMhcAllReducePostYNorm(
+            (x, res, pp, pc),
+            weights,
+            runtime=rt_ring4,
+            session=object(),
+            norm_eps=1e-6,
+            prefer_roce_ring2=True,
+        )
+
+    # 3. Non-ring2 topologies (switched 4-rank, open chain, 3-rank ring, PCIe oneshot) remain fused even with toggle on.
+    for rt_other in (rt_switched4, rt_chain4, rt_ring3):
+        assert PreparedFusedMhcAllReducePostYNorm.fits(
+            rt_other, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+        ) is True
+
+    _install_mock_b12x_fused(monkeypatch, peer_state={"xs": [], "addends": []})
+    pcie_rt = _MockPCIeAllReduceRuntime(world_size=4, rank=0, device="cpu")
+    assert PreparedFusedMhcAllReducePostYNorm.fits(
+        pcie_rt, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+    ) is True
+
+    # 4. Fallback attribute-only closed-ring runtime (without _uses_ring2 method) still respects prefer_roce_ring2=True.
+    monkeypatch.setattr(rt_ring4, "_uses_ring2", None)
+    assert mhc_overlap._roce_uses_ring2(rt_ring4, tokens * hidden * 2) is True
+    assert PreparedFusedMhcAllReducePostYNorm.fits(
+        rt_ring4, tokens, hidden, torch.bfloat16, prefer_roce_ring2=True
+    ) is False
+
+    # 5. PreparedLayer wiring on 4-rank closed RoCE ring: default uses fused mHC; prefer_roce_ring2=True falls back
+    #    to standalone PreparedAllReduce (RoceRing2AllReduceLaunch path) + SplitLaggedMHC (compile_post_y=True).
+    rt_ring4_live = _make_live_roce_runtime(world_size=4, rank=0, ring=True, ring_open=False, device="cpu")
+    monkeypatch.setattr(
+        _split_lagged,
+        "supports_split_lagged",
+        lambda device, max_tokens, h, dtype: 1 <= int(max_tokens) <= 128,
+    )
+    allreduce_calls: list[str] = []
+
+    class _StubComponent:
+        plan = object()
+
+        def __init__(self, *args, **kwargs):
+            self.kwargs = kwargs
+
+        def functional(self, **kwargs):
+            return self
+
+    class _TrackingAllReduce(_StubComponent):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            allreduce_calls.append(kwargs.get("name", ""))
+
+    class _FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+            self._released = False
+            self._auxiliary_stream = SimpleNamespace(cuda_stream=77)
+
+    for name in (
+        "PreparedMHC",
+        "PreparedAttention",
+        "UnquantizedProjection",
+        "PreparedRouter",
+        "PreparedRoutedExperts",
+        "PreparedMLP",
+        "PreparedMHCPost",
+        "ConcurrentSharedExpert",
+        "PreparedEngram",
+    ):
+        monkeypatch.setattr(decoder, name, _StubComponent)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", _TrackingAllReduce)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        decoder,
+        "_runtime_accepts",
+        lambda rt, t: 0 < t.numel() * t.element_size() <= max(rt.max_size, rt.pipe_bytes),
+    )
+    monkeypatch.setattr(mhc_overlap, "register_finalizer", lambda *a, **kw: None)
+
+    text = dict(
+        rms_norm_eps=1e-6,
+        hc_eps=1e-6,
+        hc_sinkhorn_iters=20,
+        scoring_func="sigmoid",
+        norm_topk_prob=True,
+        routed_scaling_factor=1.0,
+        swiglu_limit=10.0,
+    )
+    residual_weights = {
+        "hc_attn_fn": torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        "hc_attn_scale": torch.zeros((3,), dtype=torch.float32),
+        "hc_attn_base": torch.zeros((24,), dtype=torch.float32),
+        "attn_norm.weight": torch.ones((hidden,), dtype=torch.bfloat16),
+        "hc_ffn_fn": torch.zeros((24, 4 * hidden), dtype=torch.float32),
+        "hc_ffn_scale": torch.zeros((3,), dtype=torch.float32),
+        "hc_ffn_base": torch.zeros((24,), dtype=torch.float32),
+        "ffn_norm.weight": torch.ones((hidden,), dtype=torch.bfloat16),
+    }
+    scratch = decoder.Scratch.allocate(tokens, 1, 4, "cpu")
+
+    def _make_layer(prefer_ring2: bool, *, layer_tokens: int = tokens):
+        allreduce_calls.clear()
+        layer_scratch = decoder.Scratch.allocate(layer_tokens, 1, 4, "cpu")
+        pol = DeepSeek41TP3Policy(
+            world_size=4,
+            prefill_chunk_size=16384,
+            row_shard_prefill=False,
+            row_shard_attention=False,
+            decode=DecodeFusionPolicy(roce_ring_prefer_ring2=prefer_ring2),
+        )
+        layer_w = SimpleNamespace(
+            engram=None,
+            attention=None,
+            residual=residual_weights,
+            experts=SimpleNamespace(
+                vision_correction=None, router=None, correction=None, experts=None, shared=None
+            ),
+        )
+        return decoder.PreparedLayer(
+            1,
+            layer_w,
+            None,
+            layer_scratch,
+            SimpleNamespace(token_ids=torch.zeros(layer_tokens, dtype=torch.int64)),
+            SimpleNamespace(config=SimpleNamespace(text=text)),
+            None,
+            shard=SimpleNamespace(world_size=4),
+            mode="verify",
+            runtime=rt_ring4_live,
+            coordinator=None,
+            session=object(),
+            name="layer1",
+            workspace=_FakeArena(),
+            carry=True,
+            defer_post=True,
+            policy=pol,
+        )
+
+    # 4 tokens (40 KiB < 64 KiB) stays fused oneshot_mhc even when prefer_roce_ring2=True.
+    layer_4tok_ring2 = _make_layer(prefer_ring2=True, layer_tokens=4)
+    assert layer_4tok_ring2.split_mhc is True
+    assert isinstance(layer_4tok_ring2.attn_fused_mhc, PreparedFusedMhcAllReducePostYNorm)
+    assert isinstance(layer_4tok_ring2.ffn_fused_mhc, PreparedFusedMhcAllReducePostYNorm)
+    assert layer_4tok_ring2.ffn_hc.compile_post_y is False
+    assert layer_4tok_ring2.attention_reduce is layer_4tok_ring2.ffn_fused_mhc
+
+    # 8 tokens (80 KiB >= 64 KiB): default stays fused; prefer_roce_ring2=True routes to 1-hop ring2.
+    layer_fused = _make_layer(prefer_ring2=False, layer_tokens=8)
+    assert layer_fused.split_mhc is True
+    assert isinstance(layer_fused.attn_fused_mhc, PreparedFusedMhcAllReducePostYNorm)
+    assert isinstance(layer_fused.ffn_fused_mhc, PreparedFusedMhcAllReducePostYNorm)
+    assert layer_fused.ffn_hc.compile_post_y is False
+    assert layer_fused.attention_reduce is layer_fused.ffn_fused_mhc
+
+    layer_ring2 = _make_layer(prefer_ring2=True, layer_tokens=8)
+    assert layer_ring2.split_mhc is True
+    assert layer_ring2.attn_fused_mhc is None
+    assert layer_ring2.ffn_fused_mhc is None
+    assert layer_ring2.ffn_hc.compile_post_y is True
+    assert isinstance(layer_ring2.attention_reduce, _TrackingAllReduce)
+    assert isinstance(layer_ring2.mlp_reduce, _TrackingAllReduce)
+    assert "layer1.attention_reduce" in allreduce_calls
+    assert "layer1.mlp_reduce" in allreduce_calls
+

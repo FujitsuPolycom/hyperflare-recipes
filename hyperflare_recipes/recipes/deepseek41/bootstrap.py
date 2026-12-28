@@ -747,6 +747,7 @@ class PreparationConfig(BasePreparationConfig):
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
                     else 64
                 ),
+                roce_ring_prefer_ring2=self.parameters.roce_ring_prefer_ring2,
             )
             object.__setattr__(self, "policy", resolved)
 
@@ -1000,6 +1001,73 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         add(name, forward, "speculative", batch, logical_width, packed_inputs,
             enabled=True, packed_tokens=packed_tokens, draft_tokens=eff_drafts)
     return confidence
+
+
+def _prefill_engram_partial_rows(
+    config,
+    *,
+    world_size: int,
+    prefill_collective,
+    prefill_ar_capable: bool,
+    prefill_half_slot_ar: bool,
+    prefill_ar_max_bytes: int,
+    packed_max_tokens: int,
+    load_engram_full: bool,
+    decoder_start: int | None,
+) -> int | None:
+    """Return the trimmed ``EngramScratch.partial`` row count for ``prefill_storage``, or ``None`` for full rows.
+
+    On PCIe DMA, ``PreparedEngram`` uses ``use_all_gather=True`` for every graph with ``tokens >= 512``
+    (including packed prefill), so ``partial`` is bounded to 512 rows. On cross-host RoCE with
+    ``--row-shard-prefill``, single-request encoder/terminal-prefill graphs that satisfy row-sharding
+    (``tokens >= 512``, shard-aligned, fitting ``pipe_bytes``) also use ``use_all_gather=True`` and
+    never touch ``partial``, whereas smaller buckets (``< 512``), packed-prefill graphs
+    (``row_shard=None``), and indivisible capacities (such as TP3 powers of two) still require
+    ``partial.shape == (tokens, 25600)``.
+    """
+    if not load_engram_full or world_size <= 1:
+        return None
+    if _is_dma_runtime(prefill_collective):
+        return min(config.prefill_chunk_size, 512)
+    from hyperflare_recipes.components.collectives import _row_shard_capacity_bytes, row_shard_surfaces
+
+    if (
+        not config.row_shard_prefill
+        or decoder_start is None
+        or prefill_collective is None
+        or not row_shard_surfaces(prefill_collective)
+    ):
+        return None
+    try:
+        rs_cap_bytes = int(_row_shard_capacity_bytes(prefill_collective))
+    except AttributeError:
+        return None
+    row_bytes = 5120 * 2
+    if rs_cap_bytes <= 0 or 4 * world_size * row_bytes > rs_cap_bytes:
+        return None
+    max_unsharded = int(packed_max_tokens)
+    for cap in config.prefill_capacities:
+        cap_pad_bytes = ((cap + world_size - 1) // world_size * world_size) * row_bytes
+        uses_prefill_rt = (
+            cap >= 512
+            if prefill_ar_capable
+            else (
+                (cap >= 768 and cap % (2 * world_size * 128) == 0)
+                or (prefill_half_slot_ar and cap >= 512 and cap_pad_bytes <= prefill_ar_max_bytes)
+            )
+        )
+        fits_roce_shard = (
+            uses_prefill_rt
+            and cap >= 512
+            and cap % world_size == 0
+            and (cap // world_size) % 128 == 0
+            and 0 < cap * row_bytes <= rs_cap_bytes
+        )
+        if not fits_roce_shard:
+            max_unsharded = max(max_unsharded, cap)
+    if max_unsharded >= config.prefill_chunk_size:
+        return None
+    return min(config.prefill_chunk_size, max(max_unsharded, 512))
 
 
 def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> bool:
@@ -3309,11 +3377,27 @@ def _prepare_rank_impl(
             engram_chunk_rows=engram_chunk_rows,
             share_engram_residual=share_engram_residual,
         )
+        engram_partial_rows = _prefill_engram_partial_rows(
+            config,
+            world_size=shard.world_size,
+            prefill_collective=prefill_collective,
+            prefill_ar_capable=prefill_ar_capable,
+            prefill_half_slot_ar=prefill_half_slot_ar,
+            prefill_ar_max_bytes=prefill_ar_max_bytes,
+            packed_max_tokens=packed_max_tokens,
+            load_engram_full=load_engram_full,
+            decoder_start=weights.config.decoder_start,
+        )
         prefill_scratch_options = dict(
             engram_chunk_rows=prefill_engram_chunk_rows,
             share_engram_residual=share_engram_residual,
             engram_full_projection=(
                 load_engram_full and _is_dma_runtime(prefill_collective)
+            ),
+            **(
+                {"engram_partial_rows": engram_partial_rows}
+                if engram_partial_rows is not None and not _is_dma_runtime(prefill_collective)
+                else {}
             ),
         )
         split_count = 0 if policy is None else int(policy.memory.scratch_pool_split)
