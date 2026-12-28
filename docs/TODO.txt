@@ -1195,3 +1195,12 @@
     full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
     hardware were unavailable on the test host. Close once a full exported core
     passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Qualify Mistral 5 `--dense-quantization mxfp8` on SM120 and SM121
+    (`nemochonk-flash` TP2/TP4/TP8 and `nemochonk-nano` TP1/TP2). Run GPU
+    export (`ignition export`) and live `flare run CORE` serving, verifying
+    matched resident weight bytes against `--plan-memory`, fused
+    `clamped_relu2`/wide-residual/DSA MXFP8 execution, single-variable A/B
+    prefill and decode throughput, and KL/accuracy parity against checkpoint
+    BF16 dense weights. Close when hardware export, live serving, and parity
+    checks pass on SM120 and SM121.

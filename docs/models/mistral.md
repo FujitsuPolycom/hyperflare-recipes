@@ -78,7 +78,18 @@
   128-aligned), keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and
   `o_norm` in native BF16/FP32, using the same 29-token `auto` A16/quantized
   cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
-  gated intermediates when fused MXFP8 activations are active.
+  gated intermediates when fused MXFP8 activations are active. Passing
+  `--dense-quantization mxfp8` dynamically quantizes checkpoint-BF16 non-GDP
+  dense projections (dense FFNs, shared experts, MoE latent down/up, Sparse MQA
+  `qkv_proj`/`wo`, DSA `wq_b`, and MTP dense linears) to packed MXFP8 at load
+  time when per-rank matrix dimensions are 128-aligned (TP1/TP2/TP4/TP8 on
+  Flash and TP1/TP2/TP4 on Nano), preserving existing checkpoint `.qscale_weight`
+  scales (on Nano only `routed_expert_down_proj` and `routed_expert_up_proj`
+  lack `.qscale_weight`), keeping router `gate`, `dsa.wk_weights_proj`, norms,
+  and embeddings in native BF16/FP32, and enabling the fused
+  wide-residual/LayerNorm/`clamped_relu2` MXFP8 paths on Flash. Hardware
+  execution of `--dense-quantization mxfp8` is implemented but unqualified
+  (tracked in [`docs/TODO.txt`](../TODO.txt)).
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
@@ -194,7 +205,7 @@
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`,
+  `--dense-quantization {mxfp8}`, `--lm-head-quantization {bf12}`,
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,

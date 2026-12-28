@@ -520,6 +520,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dense_quantization(self) -> str | None:
+        return self.parameters.dense_quantization.dense_quantization
+
+    @property
     def expert_scale_compression(self) -> str | None:
         return self.parameters.expert_scale_compression.encoding
 
@@ -667,6 +671,10 @@ class PreparationConfig(BasePreparationConfig):
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
+        if self.dense_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"dense_quantization must be None or 'mxfp8', got {self.dense_quantization!r}"
             )
         if self.lm_head_quantization not in (None, "bf12"):
             raise ValueError(
@@ -2811,6 +2819,9 @@ def _preparation_identities(
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dense_quantization is not None:
+        tuning_payload["dense_quantization"] = config.dense_quantization
+        forward_namespace["dense_quantization"] = config.dense_quantization
     if config.packed_prefill:
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
@@ -3029,6 +3040,7 @@ def prepare_rank(
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
+                dense_quantization=config.dense_quantization,
                 lm_head_quantization=config.lm_head_quantization,
                 expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,

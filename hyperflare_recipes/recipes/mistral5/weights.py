@@ -447,6 +447,7 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        dense_quantization: str | None = None,
         lm_head_quantization: str | None = None,
         expert_scale_compression: str | None = None,
         steering_sidecar: str | Path | None = None,
@@ -464,6 +465,8 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if dense_quantization not in (None, "mxfp8"):
+            raise ValueError(f"dense_quantization must be None or 'mxfp8', got {dense_quantization!r}")
         if lm_head_quantization not in (None, "bf12"):
             raise ValueError(
                 f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
@@ -483,6 +486,8 @@ class Mistral5Weights:
         loader_kwargs = {}
         if expert_scale_compression is not None:
             loader_kwargs["expert_scale_compression"] = expert_scale_compression
+        if dense_quantization is not None:
+            loader_kwargs["dense_quantization"] = dense_quantization
         with Mistral5WeightLoader(
             manifest,
             device,
@@ -694,6 +699,7 @@ class Mistral5WeightLoader(DirectWeightLoader):
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
         expert_scale_compression: str | None = None,
+        dense_quantization: str | None = None,
         progress=None,
     ) -> None:
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -713,7 +719,10 @@ class Mistral5WeightLoader(DirectWeightLoader):
             raise ValueError(
                 f"expert_scale_compression must be None or 'csf', got {expert_scale_compression!r}"
             )
+        if dense_quantization not in (None, "mxfp8"):
+            raise ValueError(f"dense_quantization must be None or 'mxfp8', got {dense_quantization!r}")
         self.expert_scale_compression: str | None = expert_scale_compression
+        self.dense_quantization: str | None = dense_quantization
         self._expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
         self._overlay_keys: set[str] = set()
         self._overlay_storage_ptrs: set[int] = set()
@@ -915,7 +924,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
         columns: tuple[int, int] | None = None,
         temporary: bool = False,
     ) -> MXFP8LinearWeight | torch.Tensor:
-        return self.load_mxfp8_linear_group((prefix,), row_ranges=(rows,), column_range=columns, temporary=temporary)
+        return self.load_mxfp8_linear_group(
+            (prefix,),
+            row_ranges=(rows,),
+            column_range=columns,
+            temporary=temporary,
+        )
 
     def load_mxfp8_linear_group(
         self,
@@ -925,7 +939,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
         column_range: tuple[int, int] | None = None,
         temporary: bool = False,
     ) -> MXFP8LinearWeight | torch.Tensor:
-        """Load BF16 + FP32 ``qscale_weight`` slices and pack into one ``MXFP8LinearWeight``."""
+        """Load BF16 + FP32 ``qscale_weight`` slices and pack into one ``MXFP8LinearWeight``.
+
+        When a projection has no checkpoint ``qscale_weight`` tensor, falls back to BF16 unless
+        ``self.dense_quantization == "mxfp8"``, in which case 128-aligned per-rank slices are
+        quantized via ``quantize_bf16_linear_as_mxfp8``.
+        """
         self._require_open()
         prefixes = tuple(prefixes)
         ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
@@ -933,7 +952,39 @@ class Mistral5WeightLoader(DirectWeightLoader):
             raise ValueError("MXFP8 linear group requires matching prefixes and row_ranges")
         has_scales = [self._has_qscale(p) for p in prefixes]
         if not any(has_scales):
-            return self.load_bf16_linear_group(prefixes, row_ranges=ranges, column_range=column_range, temporary=temporary)
+            if self.dense_quantization != "mxfp8":
+                return self.load_bf16_linear_group(
+                    prefixes, row_ranges=ranges, column_range=column_range, temporary=temporary
+                )
+            total_rows = 0
+            cols: int | None = None
+            for prefix, row_range in zip(prefixes, ranges, strict=True):
+                source = self._sources[f"{prefix}.weight"]
+                if source.ndim != 2 or source.dtype != torch.bfloat16:
+                    raise ValueError(
+                        f"{prefix}.weight: expected 2D BF16 matrix, got {source.dtype} {tuple(source.shape)}"
+                    )
+                r0, r1 = _aligned_range(row_range, source.shape[0], 1)
+                c0, c1 = _aligned_range(column_range, source.shape[1], 1)
+                total_rows += r1 - r0
+                width = c1 - c0
+                if cols is None:
+                    cols = width
+                elif width != cols:
+                    raise ValueError("Fused MXFP8 linear group projections must share input width")
+            assert cols is not None
+            if total_rows % 128 != 0 or cols % 128 != 0:
+                raise ValueError(
+                    "Dense MXFP8 quantization requires 128-aligned per-rank dimensions "
+                    f"for {prefixes}: got {(total_rows, cols)} at TP{self.shard.world_size}"
+                )
+            bf16_weight = self.load_bf16_linear_group(
+                prefixes, row_ranges=ranges, column_range=column_range, temporary=True
+            )
+            alloc = None if temporary else persistent_empty
+            packed = quantize_bf16_linear_as_mxfp8(bf16_weight, allocate=alloc, rows_per_chunk=1024)
+            del bf16_weight
+            return packed
         if not all(has_scales):
             raise ValueError(f"Mixed qscale_weight presence in linear group: {prefixes}")
 
@@ -1411,9 +1462,9 @@ class Mistral5WeightLoader(DirectWeightLoader):
             if self.config.moe.use_load_balancing_bias
             else None
         )
-        down_proj = self.load_bf16_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
+        down_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_down_proj", temporary=temporary)
         latent_norm = self.load_tensor(f"{prefix}.routed_expert_norm.weight", temporary=temporary)
-        up_proj = self.load_bf16_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
+        up_proj = self.load_mxfp8_linear(f"{prefix}.routed_expert_up_proj", temporary=temporary)
         shared = self.load_dense_ffn(
             prefix,
             subpath="shared_experts",
