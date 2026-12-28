@@ -194,7 +194,11 @@
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`,
+  `--lm-head-quantization {bf12,mxfp8,nvfp4}` (MXFP8 and NVFP4 are lossy),
+  `--dual-nvfp4-decode` (keep MXFP8 for prefill and mixed batches, and
+  store NVFP4 copies for decode and speculative verification. Flash has
+  BF16 dense weights and requires `--gdp-quantization mxfp8` to supply
+  convertible projections. Incompatible with `--native-dense-activations`),
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,

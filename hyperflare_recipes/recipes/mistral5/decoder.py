@@ -292,6 +292,7 @@ class DecoderScratch:
     selected_hidden: torch.Tensor
     local_logits: torch.Tensor | None
     logits: torch.Tensor | None
+    quantized_lm_head_rounded: torch.Tensor | None
     gdp: GDPScratch
     sparse_mqa: SparseMQAScratch
     dense_ffn: UngatedMLPScratch
@@ -323,6 +324,7 @@ class DecoderScratch:
         allocate_tiered_scratch: bool = False,
         allocate_tiered_prefill_acc: bool = False,
         dedicated_selected_positions: bool = False,
+        allocate_quantized_lm_head: bool = False,
     ) -> DecoderScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("DecoderScratch token capacity must be a positive integer")
@@ -348,6 +350,11 @@ class DecoderScratch:
                 if world_size == 1 or not gather_logits
                 else torch.zeros((eff_full_logit_rows, config.vocab_size), dtype=logits_dtype, device=device)
             )
+        quantized_lm_head_rounded = (
+            torch.empty((eff_logit_rows, local_vocab), dtype=torch.bfloat16, device=device)
+            if compute_logits and allocate_quantized_lm_head and logits is not None and logits.dtype == torch.float32
+            else None
+        )
 
         class _OverlayPool:
             def __init__(self, backing=None):
@@ -437,6 +444,7 @@ class DecoderScratch:
             selected_hidden=selected_hidden,
             local_logits=local_logits,
             logits=logits,
+            quantized_lm_head_rounded=quantized_lm_head_rounded,
             gdp=gdp,
             sparse_mqa=sparse_mqa,
             dense_ffn=dense_ffn,
@@ -500,6 +508,11 @@ class DecoderScratch:
             selected_hidden=sel_h,
             local_logits=local_logits,
             logits=logits,
+            quantized_lm_head_rounded=(
+                None
+                if self.quantized_lm_head_rounded is None
+                else self.quantized_lm_head_rounded[:eff_logit_rows]
+            ),
             gdp=self.gdp.rows(tokens),
             sparse_mqa=self.sparse_mqa.rows(tokens),
             dense_ffn=self.dense_ffn.rows(tokens),
@@ -681,8 +694,16 @@ def decoder_needs_tiered_prefill_acc(
     return tokens > 8
 
 
+def _needs_rounded_head(weight) -> bool:
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+
+    return isinstance(weight, (MXFP8LinearWeight, NVFP4LinearWeight))
+
+
 def _is_mxfp8_weight(weight) -> bool:
-    return not isinstance(weight, torch.Tensor)
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight)
 
 
 def _steer_residual_update(
@@ -879,6 +900,7 @@ class PreparedMistral5Decoder:
                 allocate_tiered_scratch=has_tiered_moe,
                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
                 dedicated_selected_positions=pool.include_donor_indices,
+                allocate_quantized_lm_head=_needs_rounded_head(weights.lm_head),
             )
             if scratch is None
             else scratch
@@ -1288,6 +1310,8 @@ class PreparedMistral5Decoder:
                 session=session,
                 coordinator=coordinator,
                 name=f"{name}.lm_head",
+                workspace=workspace,
+                rounded=self.scratch.quantized_lm_head_rounded,
                 gather=gather,
             )
 

@@ -90,7 +90,7 @@ def test_lm_head_quantization_parameters_and_planning_cpu(
         PreparationConfig(
             parameters=Mistral5Parameters(
                 lm_head_quantization=LMHeadQuantizationParameters(
-                    lm_head_quantization="mxfp8"
+                    lm_head_quantization="int4"
                 )
             )
         )
@@ -461,15 +461,16 @@ def test_mistral5_mtp_helpers_and_weights_validation_cuda() -> None:
     assert _lm_head_device(packed) == device
 
     with pytest.raises(ValueError, match="lm_head_quantization"):
-        Mistral5Weights.load(None, device, lm_head_quantization="nvfp4")  # type: ignore[arg-type]
+        Mistral5Weights.load(None, device, lm_head_quantization="int4")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("world_size", [1, 2])
 @pytest.mark.parametrize("draft_fmt", [None, "mxfp8"])
+@pytest.mark.parametrize("target_fmt", ["bf12", "mxfp8", "nvfp4"])
 def test_mistral5_weights_load_bf12_lm_head_and_draft_head_cuda(
-    monkeypatch, world_size: int, draft_fmt: str | None
+    monkeypatch, world_size: int, draft_fmt: str | None, target_fmt: str
 ) -> None:
-    """Mistral5Weights.load with lm_head_quantization=bf12 loads temporary BF16, packs per-rank shard, and preserves draft_head."""
+    """Load both projections from one temporary BF16 shard and share identical MXFP8 packs."""
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.mistral5 import weights as wmod
 
@@ -571,13 +572,32 @@ def test_mistral5_weights_load_bf12_lm_head_and_draft_head_cuda(
         shard=shard,
         include_mtp=True,
         draft_head_quantization=draft_fmt,
-        lm_head_quantization="bf12",
+        lm_head_quantization=target_fmt,
     )
     assert load_lm_head_calls == [True]
-    assert isinstance(loaded.lm_head, BF12CSRLinearWeight)
-    assert loaded.lm_head.shape == (local_vocab, hidden)
-    unpacked = unpack_bf12_csr_weight(loaded.lm_head.as_b12x_weight())
-    assert torch.equal(unpacked.view(torch.uint16), expected_shard.view(torch.uint16))
+    if target_fmt == "bf12":
+        assert isinstance(loaded.lm_head, BF12CSRLinearWeight)
+        assert loaded.lm_head.shape == (local_vocab, hidden)
+        unpacked = unpack_bf12_csr_weight(loaded.lm_head.as_b12x_weight())
+        assert torch.equal(unpacked.view(torch.uint16), expected_shard.view(torch.uint16))
+    else:
+        from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
+
+        assert isinstance(loaded.lm_head, MXFP8LinearWeight if target_fmt == "mxfp8" else NVFP4LinearWeight)
+        assert (loaded.lm_head.out_features, loaded.lm_head.in_features) == (local_vocab, hidden)
+        if target_fmt == draft_fmt:
+            from ignition.preparation.rebuild_manifest import declare_weights, weight_payload_declaration
+            from hyperflare_recipes.recipes.mistral5.bootstrap import _shared_head_aliases
+
+            assert loaded.lm_head is loaded.mtp.draft_head
+            declaration = declare_weights(
+                {"weights": loaded},
+                components={"weights.lm_head": "lm_head", "weights.mtp": "mtp"},
+                aliases=_shared_head_aliases(loaded),
+            )
+            views = weight_payload_declaration(declaration)["views"]
+            aliases = [v for v in views if v["name"].startswith("weights.mtp.draft_head.")]
+            assert aliases and all(v["alias_of"].startswith("weights.lm_head.") for v in aliases)
     assert loaded.mtp is not None
     if draft_fmt is None:
         assert loaded.mtp.draft_head is None
