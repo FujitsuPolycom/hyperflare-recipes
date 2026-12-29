@@ -112,7 +112,22 @@ _FLASH_OFFLOADED_EXPERT_BYTES = _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES + _FLASH_
 
 
 def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
-    return checkpoint is not None and checkpoint.repository == _FLASH_REPO
+    if checkpoint is None:
+        return False
+    if checkpoint.repository == _FLASH_REPO or checkpoint.served_model_name == _FLASH_SERVED_NAME:
+        return True
+    if int(getattr(checkpoint, "device_bytes", 0)) >= 150_000_000_000:
+        return True
+    repo = getattr(checkpoint, "repository", None)
+    if isinstance(repo, str):
+        params_path = Path(repo) / "params.json"
+        if params_path.is_file():
+            try:
+                raw = json.loads(params_path.read_text(encoding="utf-8"))
+                return int(raw.get("dim", 0)) >= _FLASH_HIDDEN_SIZE
+            except (OSError, ValueError, TypeError):
+                return False
+    return False
 
 
 def _is_low_vram_discrete_gpus(gpus: Sequence[Any]) -> bool:
@@ -129,12 +144,15 @@ def tiered_model_tag(*, dim: int | None = None, checkpoint: Checkpoint | None = 
     return "mistral5-flash" if is_flash else "mistral5"
 
 
+def _nvfp4_projection_bytes(rows: int, columns: int) -> int:
+    """Packed E2M1 values, swizzled E4M3 scales and one FP32 gain."""
+    scale_rows = -(-rows // 128) * 128
+    scale_cols = -(-(columns // 16) // 4) * 4
+    return rows * (columns // 2) + scale_rows * scale_cols + 4
+
+
 def _nvfp4_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
-    """Per-rank persistent NVFP4 draft head bytes (4-bit values, 128-padded swizzled E4M3 scales, FP32 gain)."""
-    local_rows = _VOCAB_SIZE // world_size
-    scale_rows = -(-local_rows // 128) * 128
-    scale_cols = -(-(hidden_size // 16) // 4) * 4
-    return local_rows * (hidden_size // 2) + scale_rows * scale_cols + 4
+    return _nvfp4_projection_bytes(_VOCAB_SIZE // world_size, hidden_size)
 
 
 def _mxfp8_draft_head_bytes(world_size: int, *, hidden_size: int = _NANO_HIDDEN_SIZE) -> int:
@@ -252,10 +270,21 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
 _NANO_GDP_LAYERS = 32
 _NANO_GDP_QKV_GATE_ROWS = 18_432
 _NANO_GDP_OUT_COLS = 1_536
+_NANO_MOE_LAYERS = 28
+_NANO_EXPERT_LATENT_DIM = 768
 
 _FLASH_GDP_LAYERS = 40
 _FLASH_GDP_QKV_GATE_ROWS = 30_720
 _FLASH_GDP_OUT_COLS = 2_560
+_FLASH_MQA_LAYERS = 12
+_FLASH_DENSE_FFN_LAYERS = 4
+_FLASH_MOE_LAYERS = 36
+_FLASH_DENSE_INTERMEDIATE_DIM = 22_528
+_FLASH_SHARED_INTERMEDIATE_DIM = 7_168
+_FLASH_EXPERT_LATENT_DIM = 1_536
+_FLASH_MQA_Q_DIM = 32 * 256
+_FLASH_MQA_KV_DIM = 256
+_FLASH_DSA_Q_DIM = 8 * 128
 
 
 def _gdp_mxfp8_dimensions(checkpoint: Checkpoint | None) -> tuple[int, int, int, int]:
@@ -271,6 +300,194 @@ def _gdp_mxfp8_supported(world_size: int, checkpoint: Checkpoint | None) -> bool
     qkv_rows = qkv_gate_rows // world_size
     o_cols = out_cols // world_size
     return hidden_size % 128 == 0 and qkv_rows % 128 == 0 and o_cols % 128 == 0
+
+
+def _dense_mxfp8_matrix_shapes(
+    world_size: int,
+    checkpoint: Checkpoint | None,
+    *,
+    include_mtp: bool = True,
+    include_mtp_indexer: bool = True,
+) -> tuple[tuple[int, int, int], ...]:
+    """Return ``(count, rows, cols)`` per-rank shapes of checkpoint-BF16 non-GDP dense matrices."""
+    if _is_flash_checkpoint(checkpoint):
+        hidden = _FLASH_HIDDEN_SIZE
+        dense_inter = _FLASH_DENSE_INTERMEDIATE_DIM // world_size
+        shared_inter = _FLASH_SHARED_INTERMEDIATE_DIM // world_size
+        q_local = _FLASH_MQA_Q_DIM // world_size
+        qkv_rows = q_local + 2 * _FLASH_MQA_KV_DIM
+        shapes: list[tuple[int, int, int]] = [
+            (_FLASH_DENSE_FFN_LAYERS, dense_inter, hidden),
+            (_FLASH_DENSE_FFN_LAYERS, hidden, dense_inter),
+            (_FLASH_MOE_LAYERS, shared_inter, hidden),
+            (_FLASH_MOE_LAYERS, hidden, shared_inter),
+            (_FLASH_MOE_LAYERS, _FLASH_EXPERT_LATENT_DIM, hidden),
+            (_FLASH_MOE_LAYERS, hidden, _FLASH_EXPERT_LATENT_DIM),
+            (_FLASH_MQA_LAYERS, qkv_rows, hidden),
+            (_FLASH_MQA_LAYERS, hidden, q_local),
+            (_FLASH_MQA_LAYERS, _FLASH_DSA_Q_DIM, hidden),
+        ]
+        if include_mtp:
+            shapes.extend(
+                [
+                    (1, hidden, (2 * hidden) // world_size),
+                    (1, qkv_rows, hidden),
+                    (1, hidden, q_local),
+                    (1, _FLASH_EXPERT_LATENT_DIM, hidden),
+                    (1, hidden, _FLASH_EXPERT_LATENT_DIM),
+                    (1, shared_inter, hidden),
+                    (1, hidden, shared_inter),
+                ]
+            )
+            if include_mtp_indexer:
+                shapes.append((1, _FLASH_DSA_Q_DIM, hidden))
+        return tuple(shapes)
+
+    # Nano ships with .qscale_weight on dense FFNs, shared experts, Sparse MQA, DSA wq_b,
+    # and mtp_linear; only routed_expert_down_proj and routed_expert_up_proj are BF16.
+    moe_layers = _NANO_MOE_LAYERS + (1 if include_mtp else 0)
+    return (
+        (moe_layers, _NANO_EXPERT_LATENT_DIM, _NANO_HIDDEN_SIZE),
+        (moe_layers, _NANO_HIDDEN_SIZE, _NANO_EXPERT_LATENT_DIM),
+    )
+
+
+def _dense_mxfp8_supported(world_size: int, checkpoint: Checkpoint | None) -> bool:
+    if world_size not in (1, 2, 4, 8):
+        return False
+    if _is_flash_checkpoint(checkpoint):
+        if any(
+            dim % world_size != 0
+            for dim in (
+                _FLASH_DENSE_INTERMEDIATE_DIM,
+                _FLASH_SHARED_INTERMEDIATE_DIM,
+                _FLASH_MQA_Q_DIM,
+                2 * _FLASH_HIDDEN_SIZE,
+            )
+        ):
+            return False
+    shapes = _dense_mxfp8_matrix_shapes(world_size, checkpoint, include_mtp=True, include_mtp_indexer=True)
+    return all(rows > 0 and cols > 0 and rows % 128 == 0 and cols % 128 == 0 for _, rows, cols in shapes)
+
+
+def _mxfp8_dense_weight_savings(
+    world_size: int,
+    checkpoint: Checkpoint | None,
+    *,
+    include_mtp: bool = True,
+    include_mtp_indexer: bool = True,
+) -> int:
+    """Per-rank device bytes saved when quantizing checkpoint-BF16 non-GDP dense projections to MXFP8."""
+    return sum(
+        count * (rows * cols * 2 - mxfp8_packed_bytes(rows, cols))
+        for count, rows, cols in _dense_mxfp8_matrix_shapes(
+            world_size,
+            checkpoint,
+            include_mtp=include_mtp,
+            include_mtp_indexer=include_mtp_indexer,
+        )
+    )
+
+
+def _dual_nvfp4_decode_bytes(
+    world_size: int,
+    checkpoint: Checkpoint | None,
+    *,
+    mxfp8_gdp: bool,
+    mxfp8_dense: bool = False,
+    include_mtp: bool = True,
+    include_mtp_indexer: bool = True,
+) -> int:
+    """Net per-rank device bytes added by --dual-nvfp4-decode.
+
+    Backbone MXFP8 projections and MTP prefill-shared projections (``mtp_linear``,
+    ``mtp.attention.qkv_proj``) retain MXFP8 prefill storage plus NVFP4 decode copies.
+    Decode-only MTP projections (``wo``, ``indexer.wq_b``, MoE latent down/up, and
+    shared experts) are loaded directly as NVFP4 without retaining MXFP8 copies,
+    yielding a net reduction relative to MXFP8 storage.
+    """
+    hidden, layers, qkv_rows, out_cols = _gdp_mxfp8_dimensions(checkpoint)
+    total = 0
+    if mxfp8_gdp and _gdp_mxfp8_supported(world_size, checkpoint):
+        total += layers * (
+            _nvfp4_projection_bytes(qkv_rows // world_size, hidden)
+            + _nvfp4_projection_bytes(hidden, out_cols // world_size)
+        )
+    if _is_flash_checkpoint(checkpoint):
+        if not mxfp8_dense or not _dense_mxfp8_supported(world_size, checkpoint):
+            return total
+        dense_inter = _FLASH_DENSE_INTERMEDIATE_DIM // world_size
+        shared_inter = _FLASH_SHARED_INTERMEDIATE_DIM // world_size
+        q_local = _FLASH_MQA_Q_DIM // world_size
+        mqa_qkv = q_local + 2 * _FLASH_MQA_KV_DIM
+        total += _FLASH_DENSE_FFN_LAYERS * (
+            _nvfp4_projection_bytes(dense_inter, hidden) + _nvfp4_projection_bytes(hidden, dense_inter)
+        )
+        total += _FLASH_MOE_LAYERS * (
+            _nvfp4_projection_bytes(shared_inter, hidden)
+            + _nvfp4_projection_bytes(hidden, shared_inter)
+            + _nvfp4_projection_bytes(_FLASH_EXPERT_LATENT_DIM, hidden)
+            + _nvfp4_projection_bytes(hidden, _FLASH_EXPERT_LATENT_DIM)
+        )
+        total += _FLASH_MQA_LAYERS * (
+            _nvfp4_projection_bytes(mqa_qkv, hidden)
+            + _nvfp4_projection_bytes(hidden, q_local)
+            + _nvfp4_projection_bytes(_FLASH_DSA_Q_DIM, hidden)
+        )
+        if include_mtp:
+            total += (
+                _nvfp4_projection_bytes(hidden, (2 * hidden) // world_size)
+                + _nvfp4_projection_bytes(mqa_qkv, hidden)
+            )
+            inplace_shapes: list[tuple[int, int]] = [
+                (hidden, q_local),
+                (_FLASH_EXPERT_LATENT_DIM, hidden),
+                (hidden, _FLASH_EXPERT_LATENT_DIM),
+                (shared_inter, hidden),
+                (hidden, shared_inter),
+            ]
+            if include_mtp_indexer:
+                inplace_shapes.append((_FLASH_DSA_Q_DIM, hidden))
+            total += sum(_nvfp4_projection_bytes(r, c) - mxfp8_packed_bytes(r, c) for r, c in inplace_shapes)
+        return total
+
+    # Nano shards the query heads and FFNs, but replicates K, V, latent projs, and the DSA indexer.
+    query = 16 * 256 // world_size
+    total += 8 * (
+        _nvfp4_projection_bytes(query + 2 * 256, hidden)
+        + _nvfp4_projection_bytes(hidden, query)
+        + _nvfp4_projection_bytes(4 * 128, hidden)
+    )
+    for count, intermediate in ((4, 12_288), (28, 4_096)):
+        local = intermediate // world_size
+        total += count * (_nvfp4_projection_bytes(local, hidden) + _nvfp4_projection_bytes(hidden, local))
+    if mxfp8_dense and _dense_mxfp8_supported(world_size, checkpoint):
+        total += _NANO_MOE_LAYERS * (
+            _nvfp4_projection_bytes(_NANO_EXPERT_LATENT_DIM, hidden)
+            + _nvfp4_projection_bytes(hidden, _NANO_EXPERT_LATENT_DIM)
+        )
+    if include_mtp:
+        shared_local = 4_096 // world_size
+        total += (
+            _nvfp4_projection_bytes(hidden, (2 * hidden) // world_size)
+            + _nvfp4_projection_bytes(query + 2 * 256, hidden)
+        )
+        nano_inplace: list[tuple[int, int]] = [
+            (hidden, query),
+            (shared_local, hidden),
+            (hidden, shared_local),
+        ]
+        if include_mtp_indexer:
+            nano_inplace.append((4 * 128, hidden))
+        if mxfp8_dense and _dense_mxfp8_supported(world_size, checkpoint):
+            nano_inplace.extend(
+                [
+                    (_NANO_EXPERT_LATENT_DIM, hidden),
+                    (hidden, _NANO_EXPERT_LATENT_DIM),
+                ]
+            )
+        total += sum(_nvfp4_projection_bytes(r, c) - mxfp8_packed_bytes(r, c) for r, c in nano_inplace)
+    return total
 
 
 def _mxfp8_gdp_weight_savings(
@@ -320,6 +537,28 @@ class GDPQuantizationParameters(ParameterGroup):
         help="quantize GDP wqkv_gate and wo projections to MXFP8 while keeping w_decay_beta in BF16;"
         " saves ~1.71 GiB / world_size (Nano) or ~6.55 GiB / world_size (Flash) and accelerates decode and prefill",
         status_label=lambda v: f"GDP {v}" if v else None,
+    )
+
+
+@dataclass(frozen=True)
+class DenseQuantizationParameters(ParameterGroup):
+    """Optional MXFP8 quantization for checkpoint-BF16 non-GDP dense projections."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    dense_quantization: str | None = param(
+        None,
+        flag="--dense-quantization",
+        choices=("mxfp8",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help=(
+            "quantize checkpoint-BF16 non-GDP dense projections (dense FFNs, shared experts, "
+            "MoE latent down/up, Sparse MQA/DSA wq_b, and MTP dense linears) to MXFP8 while "
+            "preserving existing checkpoint .qscale_weight scales and keeping router gates, "
+            "wk_weights_proj, norms, and embeddings in native precision"
+        ),
+        status_label=lambda v: f"dense {v}" if v else None,
     )
 
 
@@ -590,18 +829,17 @@ class _Mistral5MixedPrefillParameters(MixedPrefillParameters):
 
 @dataclass(frozen=True)
 class LMHeadQuantizationParameters(ParameterGroup):
-    """Optional bit-exact BF12 + CSR packing for Mistral 5 vocabulary projection."""
+    """Optional lossless BF12 + CSR or lossy MXFP8/NVFP4 target vocabulary projection."""
 
     default_group: ClassVar[str | None] = "advanced options"
 
     lm_head_quantization: str | None = param(
         None,
         flag="--lm-head-quantization",
-        choices=("bf12",),
+        choices=("bf12", "mxfp8", "nvfp4"),
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
-        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
+        help="pack target lm_head as bit-exact BF12 + CSR (SM120/SM121), or quantize to MXFP8 or NVFP4",
         status_label=lambda v: f"lm_head {v}" if v else None,
     )
 
@@ -629,7 +867,20 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    dense_quantization: DenseQuantizationParameters = DenseQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
+    dual_nvfp4_decode: bool = param(
+        False,
+        flag="--dual-nvfp4-decode",
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help=(
+            "keep MXFP8 dense projections for prefill and mixed batches while using NVFP4"
+            " copies for decode, speculative verification, and MTP drafting (Flash requires"
+            " --gdp-quantization mxfp8 or --dense-quantization mxfp8)"
+        ),
+        status_label=lambda v: "dual NVFP4 decode" if v else None,
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     steering_sidecar: str | None = param(
         None,
@@ -677,6 +928,17 @@ class Mistral5Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.dual_nvfp4_decode and self.native_dense_activations.enabled:
+            raise UsageError("--dual-nvfp4-decode is incompatible with --native-dense-activations")
+        if (
+            self.dual_nvfp4_decode
+            and _is_flash_checkpoint(context.checkpoint)
+            and self.gdp_quantization.gdp_quantization != "mxfp8"
+            and self.dense_quantization.dense_quantization != "mxfp8"
+        ):
+            raise UsageError(
+                "--dual-nvfp4-decode on Flash requires --gdp-quantization mxfp8 or --dense-quantization mxfp8"
+            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -689,6 +951,12 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--gdp-quantization mxfp8 requires 128-aligned per-rank GDP dimensions "
                     f"(hidden={hidden_size}, wqkv_gate_rows={qkv_rows}, wo_cols={o_cols} at TP{context.world_size})"
+                )
+        if self.dense_quantization.dense_quantization == "mxfp8" and context.world_size is not None:
+            if not _dense_mxfp8_supported(context.world_size, context.checkpoint):
+                raise UsageError(
+                    "--dense-quantization mxfp8 requires 128-aligned per-rank dense projection dimensions "
+                    f"at TP{context.world_size}"
                 )
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
@@ -764,7 +1032,8 @@ class Mistral5Parameters(RecipeParameters):
         hidden_size = _FLASH_HIDDEN_SIZE if is_flash else _NANO_HIDDEN_SIZE
         spec_active = self.speculation is not None and self.speculation.draft_tokens > 0
         fmt = self.draft_quantization.draft_head_quantization
-        if fmt is not None and spec_active and context.world_size is not None:
+        shared_head = fmt == "mxfp8" and self.lm_head_quantization.lm_head_quantization == "mxfp8"
+        if fmt is not None and spec_active and not shared_head and context.world_size is not None:
             weights_bytes += _draft_head_bytes(fmt, context.world_size, hidden_size=hidden_size)
         if (
             self.gdp_quantization.gdp_quantization == "mxfp8"
@@ -779,8 +1048,41 @@ class Mistral5Parameters(RecipeParameters):
                 qkv_gate_rows=qkv_gate_rows,
                 out_cols=out_cols,
             )
-        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
+        if (
+            self.dense_quantization.dense_quantization == "mxfp8"
+            and context.world_size is not None
+            and _dense_mxfp8_supported(context.world_size, context.checkpoint)
+        ):
+            weights_bytes = max(
+                0,
+                weights_bytes
+                - _mxfp8_dense_weight_savings(
+                    context.world_size,
+                    context.checkpoint,
+                    include_mtp=spec_active,
+                    include_mtp_indexer=(self.localspark.mtp_local_window is None),
+                ),
+            )
+        lm_fmt = self.lm_head_quantization.lm_head_quantization
+        if lm_fmt == "bf12" and context.world_size is not None:
             weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
+        elif lm_fmt in ("mxfp8", "nvfp4") and context.world_size is not None:
+            bf16_head = (262144 * hidden_size * 2) // max(1, context.world_size)
+            quant_head = _draft_head_bytes(lm_fmt, context.world_size, hidden_size=hidden_size)
+            weights_bytes = max(0, weights_bytes - max(0, bf16_head - quant_head))
+        if self.dual_nvfp4_decode and context.world_size is not None:
+            weights_bytes = max(
+                0,
+                weights_bytes
+                + _dual_nvfp4_decode_bytes(
+                    context.world_size,
+                    context.checkpoint,
+                    mxfp8_gdp=self.gdp_quantization.gdp_quantization == "mxfp8",
+                    mxfp8_dense=self.dense_quantization.dense_quantization == "mxfp8",
+                    include_mtp=spec_active,
+                    include_mtp_indexer=(self.localspark.mtp_local_window is None),
+                ),
+            )
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)
@@ -941,6 +1243,7 @@ RECIPE = Recipe(
 )
 
 __all__ = [
+    "DenseQuantizationParameters",
     "GDPQuantizationParameters",
     "LMHeadQuantizationParameters",
     "LocalSparkParameters",
