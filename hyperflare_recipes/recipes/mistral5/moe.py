@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession
+from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -23,6 +26,14 @@ from ignition.preparation.triton import launch_triton, prepare_triton
 from .config import MoEConfig
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch
 from .weights import LatentMoEWeights
+from .wide_residual import (
+    MXFP8Activation,
+    _num_warps_for_block,
+    _quantize_store_mxfp8_row,
+    _store_padded_mxfp8_row,
+    allocate_mxfp8_activation,
+    weight_supports_fused_mxfp8,
+)
 
 _INT64_MIN = tl.constexpr(-(2**63))
 
@@ -259,6 +270,151 @@ class _PreparedLogitBiasRouter:
         if self.scratch is None:
             return scratch
         return None
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def rms_norm_mxfp8_kernel(
+    x_ptr,
+    weight_ptr,
+    q_ptr,
+    scale_rows_ptr,
+    scale_mma_ptr,
+    num_tokens,
+    x_row_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    K_TILES: tl.constexpr,
+):
+    """Fused FP32 RMSNorm + block-32 MXFP8 quantization in b12x dense MMA layout."""
+    row = tl.program_id(0).to(tl.int64)
+    num_groups: tl.constexpr = BLOCK // 32
+    if row >= num_tokens:
+        _store_padded_mxfp8_row(scale_mma_ptr, row, K_TILES, num_groups)
+        return
+    groups = tl.arange(0, num_groups)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    mask = offs < DIM
+    x = tl.load(x_ptr + row * x_row_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    variance = libdevice.div_rn(
+        tl.sum(tl.sum(x * x, axis=1), axis=0),
+        tl.full([], DIM, tl.float32),
+    )
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    # Round after RMSNorm to BF16 before MXFP8 quantization to match reference precision.
+    y = (x * libdevice.rsqrt(variance + EPS) * w).to(tl.bfloat16).to(tl.float32)
+    _quantize_store_mxfp8_row(
+        y,
+        q_ptr,
+        scale_rows_ptr,
+        scale_mma_ptr,
+        row,
+        groups,
+        offs,
+        DIM,
+        K_TILES,
+    )
+
+
+def prepare_rms_norm_mxfp8(
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    out_mx: MXFP8Activation,
+    tokens: int,
+    *,
+    eps: float,
+) -> tuple[object, tuple[int, int, int], dict[str, object]]:
+    """Compile ``rms_norm_mxfp8_kernel`` and return ``(compiled, grid, options)``."""
+    hidden = int(source.shape[1])
+    block = triton.next_power_of_2(hidden)
+    padded_rows = ((tokens + 127) // 128) * 128
+    grid = (padded_rows, 1, 1)
+    options: dict[str, object] = dict(
+        DIM=hidden,
+        EPS=float(eps),
+        BLOCK=block,
+        K_TILES=hidden // 128,
+        num_warps=_num_warps_for_block(block),
+        enable_fp_fusion=False,
+    )
+    compiled = prepare_triton(
+        rms_norm_mxfp8_kernel,
+        (
+            source,
+            weight,
+            out_mx.values,
+            out_mx.scale_rows,
+            out_mx.scale_mma,
+            tokens,
+            int(source.stride(0)),
+        ),
+        grid,
+        **options,
+    ).compiled
+    return compiled, grid, options
+
+
+def launch_rms_norm_mxfp8(
+    compiled,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    out_mx: MXFP8Activation,
+    tokens: int,
+    grid: tuple[int, int, int],
+    options: dict[str, object],
+) -> None:
+    """Launch a prepared ``rms_norm_mxfp8_kernel`` into ``out_mx``."""
+    launch_triton(
+        rms_norm_mxfp8_kernel,
+        compiled,
+        (
+            source,
+            weight,
+            out_mx.values,
+            out_mx.scale_rows,
+            out_mx.scale_mma,
+            tokens,
+            int(source.stride(0)),
+        ),
+        grid,
+        **options,
+    )
+
+
+def _mxfp8_activation_from_bf16_scratch(
+    buffer: torch.Tensor,
+    source: torch.Tensor,
+    tokens: int,
+    hidden: int,
+) -> MXFP8Activation:
+    """Carve 256-byte-aligned MXFP8 planes out of unused BF16 ``buffer`` when disjoint and large enough."""
+    from b12x.quantization import mxfp8
+
+    values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(tokens, hidden)
+    values_n = math.prod(values_shape)
+    row_n = math.prod(row_shape)
+    mma_n = math.prod(mma_shape)
+    row_off = ((values_n + 255) // 256) * 256
+    mma_off = ((row_off + row_n + 255) // 256) * 256
+    total_n = mma_off + mma_n
+    if buffer.device.type == "meta" or source.device.type == "meta":
+        disjoint = buffer is not source
+    else:
+        buf_lo = buffer.data_ptr()
+        buf_hi = buf_lo + buffer.nbytes
+        src_lo = source.data_ptr()
+        src_hi = src_lo + source.nbytes
+        disjoint = buf_hi <= src_lo or src_hi <= buf_lo
+    aligned = buffer.device.type != "cuda" or buffer.data_ptr() % 256 == 0
+    if buffer.is_contiguous() and disjoint and aligned and buffer.nbytes >= total_n:
+        raw = buffer.reshape(-1).view(torch.uint8)
+        values = raw[:values_n].view(torch.float8_e4m3fn).view(values_shape)
+        scale_rows = raw[row_off : row_off + row_n].view(row_shape)
+        scale_mma = raw[mma_off : mma_off + mma_n].view(mma_shape)
+        if tokens % 128 != 0 and scale_mma.device.type != "meta":
+            scale_mma.zero_()
+        return MXFP8Activation(values=values, scale_rows=scale_rows, scale_mma=scale_mma)
+    return allocate_mxfp8_activation(tokens, hidden, buffer.device)
 
 
 @dataclass(frozen=True)
@@ -511,28 +667,73 @@ class PreparedLatentMoE:
             if has_tp
             else None
         )
-        self.routed_norm = (
-            PreparedRMSNorm(
+        latent = int(moe.expert_latent_dim)
+        self._fuse_routed_up_mxfp8 = (
+            moe.expert_latent_rms_norm
+            and weights.routed_expert_norm is not None
+            and routed_workspace is not None
+            and self.tokens > 0
+            and weight_supports_fused_mxfp8(weights.routed_expert_up_proj, self.device, latent)
+            and uses_quantized_dense_activation(
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
+        )
+        self._routed_up_mx: MXFP8Activation | None = None
+        self._routed_norm_compiled = None
+        self._routed_norm_grid: tuple[int, int, int] | None = None
+        self._routed_norm_options: dict[str, object] | None = None
+        if self._fuse_routed_up_mxfp8:
+            assert weights.routed_expert_norm is not None
+            self.routed_norm = None
+            self._routed_up_mx = _mxfp8_activation_from_bf16_scratch(
+                scratch.normed_latent,
+                scratch.reduced_expert_out,
+                self.tokens,
+                latent,
+            )
+            self._routed_norm_compiled, self._routed_norm_grid, self._routed_norm_options = prepare_rms_norm_mxfp8(
                 scratch.reduced_expert_out,
                 weights.routed_expert_norm,
-                scratch.normed_latent,
+                self._routed_up_mx,
+                self.tokens,
                 eps=norm_eps,
-                session=session,
-                name=f"{name}.routed_norm",
             )
-            if moe.expert_latent_rms_norm
-            else None
-        )
-        up_source = scratch.normed_latent if self.routed_norm is not None else scratch.reduced_expert_out
-        self.proj_up = prepare_projection(
-            up_source,
-            weights.routed_expert_up_proj,
-            scratch.routed_output,
-            session=session,
-            name=f"{name}.routed_up",
-            workspace=routed_workspace,
-            activation_mode=activation_mode,
-        )
+            self.proj_up = prepare_projection(
+                scratch.reduced_expert_out,
+                weights.routed_expert_up_proj,
+                scratch.routed_output,
+                session=session,
+                name=f"{name}.routed_up",
+                workspace=routed_workspace,
+                activation_mode="quantized",
+                encoded=self._routed_up_mx.as_mxfp8_rows(),
+            )
+        else:
+            self.routed_norm = (
+                PreparedRMSNorm(
+                    scratch.reduced_expert_out,
+                    weights.routed_expert_norm,
+                    scratch.normed_latent,
+                    eps=norm_eps,
+                    session=session,
+                    name=f"{name}.routed_norm",
+                )
+                if moe.expert_latent_rms_norm
+                else None
+            )
+            up_source = scratch.normed_latent if self.routed_norm is not None else scratch.reduced_expert_out
+            self.proj_up = prepare_projection(
+                up_source,
+                weights.routed_expert_up_proj,
+                scratch.routed_output,
+                session=session,
+                name=f"{name}.routed_up",
+                workspace=routed_workspace,
+                activation_mode=activation_mode,
+            )
 
         self.shared_mlp = PreparedUngatedMLP(
             ffn_source,
@@ -587,6 +788,7 @@ class PreparedLatentMoE:
                 self.routed_all_reduce.functional(session=session)
             if self.routed_norm is not None:
                 self.routed_norm = self.routed_norm.functional()
+            self._routed_up_mx = None
             self.proj_up.functional(session=session)
         if shared and not self._shared_functional:
             self._shared_functional = True
@@ -668,6 +870,27 @@ class PreparedLatentMoE:
     ) -> torch.Tensor:
         """All-reduce (if TP > 1), normalize, and up-project routed latent outputs."""
         reduced = local_latent if self.routed_all_reduce is None else self.routed_all_reduce(local_latent)
+        if self._fuse_routed_up_mxfp8:
+            assert self.weights.routed_expert_norm is not None
+            assert self._routed_norm_grid is not None and self._routed_norm_options is not None
+            if self._routed_functional:
+                up_mx = allocate_mxfp8_activation(self.tokens, int(reduced.shape[1]), reduced.device)
+            else:
+                assert self._routed_up_mx is not None
+                up_mx = self._routed_up_mx
+            launch_rms_norm_mxfp8(
+                self._routed_norm_compiled,
+                reduced,
+                self.weights.routed_expert_norm,
+                up_mx,
+                self.tokens,
+                self._routed_norm_grid,
+                self._routed_norm_options,
+            )
+            up_kwargs = {"encoded_bases": up_mx.bases, "prequantized": True}
+            return self.proj_up(reduced, **up_kwargs) if output is None else self.proj_up(
+                reduced, output=output, **up_kwargs
+            )
         normed = reduced if self.routed_norm is None else self.routed_norm(reduced)
         return self.proj_up(normed) if output is None else self.proj_up(normed, output=output)
 
