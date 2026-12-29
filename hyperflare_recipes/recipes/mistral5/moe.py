@@ -405,6 +405,7 @@ class PreparedLatentMoE:
         clamp_scale: float = 16.0,
         norm_eps: float = 1e-5,
         num_valid_tokens: torch.Tensor | None = None,
+        shortcut_encoded=None,
         shared_encoded=None,
         activation_mode: str = "auto",
         reserve_sms: int = 0,
@@ -477,6 +478,7 @@ class PreparedLatentMoE:
             name=f"{name}.routed_down",
             workspace=routed_workspace,
             activation_mode=activation_mode,
+            encoded=shortcut_encoded,
         )
         tiered_kwargs = (
             {
@@ -602,9 +604,15 @@ class PreparedLatentMoE:
         shortcut_source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        shortcut_encoded_bases=None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute rank-local routed MoE up to latent reduction (zero collectives)."""
+        down_kwargs = (
+            {}
+            if shortcut_encoded_bases is None
+            else {"encoded_bases": shortcut_encoded_bases, "prequantized": True}
+        )
         if self._routed_functional:
             logits = self.proj_gate(shortcut_source)
             valid = self.num_valid_tokens if num_valid_tokens is None else num_valid_tokens
@@ -614,16 +622,16 @@ class PreparedLatentMoE:
                     local_ids, local_weights = self.experts.launch_demand(
                         routes.ids, routes.weights, num_valid_tokens=valid
                     )
-                    latent = self.proj_down(shortcut_source)
+                    latent = self.proj_down(shortcut_source, **down_kwargs)
                     local = self.experts.finish_staged(latent, local_ids, local_weights)
                 else:
-                    latent = self.proj_down(shortcut_source)
+                    latent = self.proj_down(shortcut_source, **down_kwargs)
                     local = self.experts(latent, routes.ids, routes.weights, num_valid_tokens=valid)
                 if output is not None and output is not local:
                     output.copy_(local)
                     return output
                 return local
-            latent = self.proj_down(shortcut_source)
+            latent = self.proj_down(shortcut_source, **down_kwargs)
             return self.experts(latent, routes.ids, routes.weights, output=output)
 
         if num_valid_tokens is not None and num_valid_tokens is not self.num_valid_tokens:
@@ -641,10 +649,10 @@ class PreparedLatentMoE:
                     self.scratch.routes.weights,
                     num_valid_tokens=valid,
                 )
-                latent = self.proj_down(shortcut_source)
+                latent = self.proj_down(shortcut_source, **down_kwargs)
                 local = self.experts.finish_staged(latent, local_ids, local_weights)
             else:
-                latent = self.proj_down(shortcut_source)
+                latent = self.proj_down(shortcut_source, **down_kwargs)
                 local = self.experts(
                     latent,
                     self.scratch.routes.ids,
@@ -653,7 +661,7 @@ class PreparedLatentMoE:
                     prefill_acc=self.scratch.tiered_prefill_acc,
                 )
         else:
-            self.proj_down(shortcut_source)
+            self.proj_down(shortcut_source, **down_kwargs)
             local = self.experts()
         if output is not None and output is not local:
             output.copy_(local)
@@ -676,10 +684,15 @@ class PreparedLatentMoE:
         shortcut_source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        shortcut_encoded_bases=None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute the full routed branch (router -> latent down -> experts -> norm -> up)."""
-        local = self.run_routed_local(shortcut_source, num_valid_tokens=num_valid_tokens)
+        local = self.run_routed_local(
+            shortcut_source,
+            num_valid_tokens=num_valid_tokens,
+            shortcut_encoded_bases=shortcut_encoded_bases,
+        )
         return self.finish_routed(local, output=output)
 
     def run_shared(
@@ -705,10 +718,15 @@ class PreparedLatentMoE:
         ffn_source: torch.Tensor,
         *,
         num_valid_tokens: torch.Tensor | None = None,
+        shortcut_encoded_bases=None,
         shared_encoded_bases=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run both routed and shared branches serially and return ``(routed_out, shared_out)``."""
-        routed = self.run_routed(shortcut_source, num_valid_tokens=num_valid_tokens)
+        routed = self.run_routed(
+            shortcut_source,
+            num_valid_tokens=num_valid_tokens,
+            shortcut_encoded_bases=shortcut_encoded_bases,
+        )
         shared = self.run_shared(ffn_source, encoded_bases=shared_encoded_bases)
         return routed, shared
 

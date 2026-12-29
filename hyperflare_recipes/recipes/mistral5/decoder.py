@@ -304,6 +304,7 @@ class DecoderScratch:
     reduced_dense_ffn: torch.Tensor
     moe: LatentMoEScratch
     overlay_slab: torch.Tensor | None = None
+    shortcut_mx: MXFP8Activation | None = None
 
     @classmethod
     def allocate(
@@ -326,6 +327,7 @@ class DecoderScratch:
         include_mxfp8_indexer_q: bool = False,
         include_bf16_indexer_q: bool = True,
         allocate_mxfp8: bool = True,
+        allocate_shortcut_mxfp8: bool = False,
         allocate_tiered_scratch: bool = False,
         allocate_tiered_prefill_acc: bool = False,
         dedicated_selected_positions: bool = False,
@@ -459,6 +461,7 @@ class DecoderScratch:
                 allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
             ),
             overlay_slab=slab,
+            shortcut_mx=allocate_mxfp8_activation(tokens, dim, device) if allocate_shortcut_mxfp8 else None,
         )
 
     def rows(self, tokens: int, *, logit_rows: int | None = None, gather_logits: bool = True) -> DecoderScratch:
@@ -512,6 +515,7 @@ class DecoderScratch:
             reduced_dense_ffn=self.reduced_dense_ffn[:tokens],
             moe=self.moe.rows(tokens),
             overlay_slab=self.overlay_slab,
+            shortcut_mx=None if self.shortcut_mx is None else self.shortcut_mx.rows(tokens),
         )
 
 
@@ -534,6 +538,27 @@ def decoder_weights_support_fused_w2_mxfp8(
             if not weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
                 return False
     return True
+
+
+def _block_supports_shortcut_mxfp8(block_w: BlockWeights, device: torch.device | str, hidden: int) -> bool:
+    return (
+        block_w.spec.is_moe
+        and block_w.spec.has_shortcut_moe
+        and isinstance(block_w.ffn, LatentMoEWeights)
+        and block_w.ffn.shortcut_read_logit is not None
+        and block_w.ffn.shortcut_norm is not None
+        and block_w.ffn.shortcut_norm.dtype == torch.bfloat16
+        and weight_supports_fused_mxfp8(block_w.ffn.routed_expert_down_proj, device, hidden)
+    )
+
+
+def decoder_weights_support_shortcut_mxfp8(
+    weights: Mistral5Weights,
+    device: torch.device | str,
+) -> bool:
+    """Return True when any shortcut MoE block has an MXFP8 ``routed_expert_down_proj``."""
+    hidden = int(weights.config.dim)
+    return any(_block_supports_shortcut_mxfp8(block, device, hidden) for block in weights.blocks)
 
 
 def decoder_gdp_gated_scratch_flags(
@@ -629,6 +654,7 @@ class _PreparedBlock:
     end_write_next_read: PreparedWideWriteDualRead
     next_emit_mixer_mxfp8: bool
     next_has_shortcut: bool
+    next_emit_shortcut_mxfp8: bool = False
     steering: LayerSteeringV2 | None = None
 
 
@@ -856,6 +882,7 @@ class PreparedMistral5Decoder:
             and bool(gdp_blocks)
             and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
         )
+        use_shortcut_mxfp8 = use_fused_mxfp8 and decoder_weights_support_shortcut_mxfp8(weights, self.device)
         if scratch is None and workspace is not None:
             use_mxfp8_idx_q, use_bf16_idx_q = decoder_indexer_q_scratch_flags(
                 weights,
@@ -884,6 +911,7 @@ class PreparedMistral5Decoder:
                 include_mxfp8_indexer_q=use_mxfp8_idx_q,
                 include_bf16_indexer_q=use_bf16_idx_q,
                 allocate_mxfp8=any_mxfp8,
+                allocate_shortcut_mxfp8=use_shortcut_mxfp8,
                 allocate_tiered_scratch=has_tiered_moe,
                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
                 dedicated_selected_positions=pool.include_donor_indices,
@@ -988,6 +1016,13 @@ class PreparedMistral5Decoder:
                 return block_w.ffn.shortcut_read_logit, block_w.ffn.shortcut_norm
             return None, None
 
+        def _block_shortcut_emit_mxfp8(block_w: BlockWeights) -> bool:
+            return (
+                use_fused_mxfp8
+                and self.scratch.shortcut_mx is not None
+                and _block_supports_shortcut_mxfp8(block_w, self.device, config.dim)
+            )
+
         max_forget = config.wide_residual.max_forget
         eps = config.norm_eps
         num_blocks = len(weights.blocks)
@@ -998,6 +1033,7 @@ class PreparedMistral5Decoder:
         first_sc_logit, first_sc_norm = _block_shortcut_read(first_block)
         self._first_emit_mixer_mxfp8 = _block_mixer_emit_mxfp8(first_block)
         self._first_has_shortcut = first_sc_logit is not None
+        self._first_emit_shortcut_mxfp8 = _block_shortcut_emit_mxfp8(first_block)
         self.entry_read = PreparedWideWriteDualRead(
             self.scratch.streams,
             first_block.attention_connection.read_logit,
@@ -1010,7 +1046,7 @@ class PreparedMistral5Decoder:
             norm_weight_2=first_sc_norm,
             eps_2=eps,
             store_normed_2=True,
-            emit_mxfp8_2=False,
+            emit_mxfp8_2=self._first_emit_shortcut_mxfp8,
             write_scale_rows=False,
         )
 
@@ -1019,6 +1055,11 @@ class PreparedMistral5Decoder:
             None
             if (not use_fused_mxfp8 or self.scratch.mixer_mx is None)
             else self.scratch.mixer_mx.as_mxfp8_rows()
+        )
+        shortcut_mx_rows = (
+            None
+            if (not use_fused_mxfp8 or self.scratch.shortcut_mx is None)
+            else self.scratch.shortcut_mx.as_mxfp8_rows()
         )
         ffn_mx_rows = (
             None
@@ -1158,6 +1199,7 @@ class PreparedMistral5Decoder:
                         emit_mxfp8_1=ffn_emit_mxfp8,
                         write_scale_rows=False,
                     )
+                    shortcut_emit_mxfp8 = _block_shortcut_emit_mxfp8(block_w)
                     moe_layer = PreparedLatentMoE(
                         block_w.ffn,
                         config.moe,
@@ -1171,6 +1213,7 @@ class PreparedMistral5Decoder:
                         clamp_scale=config.squared_relu_tanh_clamp_scale,
                         norm_eps=eps,
                         num_valid_tokens=metadata.gdp.num_tokens,
+                        shortcut_encoded=shortcut_mx_rows if shortcut_emit_mxfp8 else None,
                         shared_encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
                         activation_mode=activation_mode,
                         reserve_sms=moe_reserve_sms,
@@ -1201,10 +1244,16 @@ class PreparedMistral5Decoder:
                         layer_ref = moe_layer
                         if layer_ref.has_routed_collective:
                             def _run_side(inputs, outputs, _layer=layer_ref):
-                                _layer.run_routed_local(inputs[0], output=outputs[0])
+                                encoded_bases = tuple(inputs[2:5]) if len(inputs) >= 5 else None
+                                _layer.run_routed_local(
+                                    inputs[0], shortcut_encoded_bases=encoded_bases, output=outputs[0]
+                                )
                         else:
                             def _run_side(inputs, outputs, _layer=layer_ref):
-                                _layer.run_routed(inputs[0], output=outputs[0])
+                                encoded_bases = tuple(inputs[2:5]) if len(inputs) >= 5 else None
+                                _layer.run_routed(
+                                    inputs[0], shortcut_encoded_bases=encoded_bases, output=outputs[0]
+                                )
                         routed_task = side_streams.register(_run_side, "mistral5-shortcut-moe", self.device)
 
             # End-of-block wide-residual write fused with next block's read (or final readout_norm).
@@ -1214,11 +1263,13 @@ class PreparedMistral5Decoder:
                 next_norm_1 = next_w.attention_norm
                 next_emit_mxfp8 = _block_mixer_emit_mxfp8(next_w)
                 next_sc_logit, next_sc_norm = _block_shortcut_read(next_w)
+                next_emit_shortcut_mxfp8 = _block_shortcut_emit_mxfp8(next_w)
             else:
                 next_read_logit_1 = weights.readout_logit
                 next_norm_1 = weights.norm
                 next_emit_mxfp8 = False
                 next_sc_logit, next_sc_norm = None, None
+                next_emit_shortcut_mxfp8 = False
 
             if spec.is_moe:
                 assert block_w.ffn_connection is not None
@@ -1251,7 +1302,7 @@ class PreparedMistral5Decoder:
                 norm_weight_2=next_sc_norm,
                 eps_2=eps,
                 store_normed_2=True,
-                emit_mxfp8_2=False,
+                emit_mxfp8_2=next_emit_shortcut_mxfp8,
                 write_scale_rows=False,
             )
             prepared_blocks.append(
@@ -1269,6 +1320,7 @@ class PreparedMistral5Decoder:
                     end_write_next_read=end_write_next_read,
                     next_emit_mixer_mxfp8=next_emit_mxfp8,
                     next_has_shortcut=next_sc_logit is not None,
+                    next_emit_shortcut_mxfp8=next_emit_shortcut_mxfp8,
                     steering=None if weights.steering is None else weights.steering.layers.get(spec.block_idx),
                 )
             )
@@ -1378,14 +1430,18 @@ class PreparedMistral5Decoder:
         )
 
         streams = scratch.streams
+        shortcut_mx_dst = getattr(scratch, "shortcut_mx", None)
+        entry_extra = {"mxfp8_out_2": shortcut_mx_dst} if getattr(self, "_first_emit_shortcut_mxfp8", False) else {}
         _, (mixer_in, mixer_mx), second = self.entry_read(
             streams,
             out_1=scratch.mixer_in,
             mxfp8_out_1=scratch.mixer_mx if self._first_emit_mixer_mxfp8 else None,
             out_2=scratch.shortcut_in if self._first_has_shortcut else None,
+            **entry_extra,
         )
         assert mixer_in is not None
         shortcut_in = None if second is None else second[0]
+        shortcut_mx = None if second is None else second[1]
         last_idx = len(self.blocks) - 1
         token_scale = meta.steering_scale
 
@@ -1396,14 +1452,19 @@ class PreparedMistral5Decoder:
 
             if spec.is_moe:
                 assert block.moe is not None and shortcut_in is not None
+                shortcut_bases = None if shortcut_mx is None else shortcut_mx.bases
                 if block.routed_task is not None:
                     side_inputs = [shortcut_in, meta.gdp.num_tokens]
+                    if shortcut_bases is not None:
+                        side_inputs.extend(shortcut_bases)
                     side_outputs = [
                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
-                else:
+                elif shortcut_bases is None:
                     routed_out = block.moe.run_routed(shortcut_in)
+                else:
+                    routed_out = block.moe.run_routed(shortcut_in, shortcut_encoded_bases=shortcut_bases)
 
             if spec.is_gdp:
                 assert isinstance(block.mixer, PreparedGDP)
@@ -1472,6 +1533,9 @@ class PreparedMistral5Decoder:
                 end_extra = None
 
             out_1_dst = scratch.final_hidden if idx == last_idx else scratch.mixer_in
+            end_mx2_extra = (
+                {"mxfp8_out_2": shortcut_mx_dst} if getattr(block, "next_emit_shortcut_mxfp8", False) else {}
+            )
             streams, (next_in, next_mx), next_second = block.end_write_next_read(
                 streams,
                 end_update,
@@ -1480,11 +1544,13 @@ class PreparedMistral5Decoder:
                 out_1=out_1_dst,
                 mxfp8_out_1=scratch.mixer_mx if block.next_emit_mixer_mxfp8 else None,
                 out_2=scratch.shortcut_in if block.next_has_shortcut else None,
+                **end_mx2_extra,
             )
             assert next_in is not None
             mixer_in = next_in
             mixer_mx = next_mx
             shortcut_in = None if next_second is None else next_second[0]
+            shortcut_mx = None if next_second is None else next_second[1]
 
         final_hidden = mixer_in
         if meta.logit_row_indices is not None:
