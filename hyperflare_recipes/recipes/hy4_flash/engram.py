@@ -982,15 +982,22 @@ class PreparedTableRequests:
         self.token_map = tables.device_token_map
         self.pad_id = tables.pad_token_id
         self.pad_compressed = tables.token_map[tables.pad_token_id]
-        self.head_range = getattr(tables, "head_range", (0, ENGRAM_HEADS))
+        h0, h1 = getattr(tables, "head_range", (0, ENGRAM_HEADS))
+        self.local_heads = h1 - h0
+        is_trigram = persistent_copy(
+            torch.tensor([h >= ENGRAM_HEADS_PER_NGRAM for h in range(h0, h1)], dtype=torch.bool, device=device)
+        )
         self.layer_params = tuple(
             (
                 spec.layer,
                 tables.inputs[spec.layer].hashes[:tokens],
                 tables.mailboxes[spec.layer].device_view,
                 persistent_copy(torch.tensor(spec.multipliers, dtype=torch.int64, device=device)),
-                persistent_copy(torch.tensor(spec.primes, dtype=torch.int64, device=device)),
-                persistent_copy(torch.tensor(spec.offsets, dtype=torch.int64, device=device)),
+                persistent_copy(torch.tensor(spec.primes[h0:h1], dtype=torch.int64, device=device)),
+                persistent_copy(
+                    torch.tensor([o - spec.offsets[h0] for o in spec.offsets[h0:h1]], dtype=torch.int64, device=device)
+                ),
+                is_trigram,
             )
             for spec in tables.specs
         )
@@ -1044,14 +1051,12 @@ class PreparedTableRequests:
             & (m.token_ids != self.pad_id)
         )
 
-        h0, h1 = self.head_range
-        for _, hashes_buf, mailbox, multipliers, primes, offsets in self.layer_params:
+        for _, hashes_buf, mailbox, multipliers, local_primes, local_offsets, is_trigram in self.layer_params:
             mixed = comp * multipliers[None, :]  # [T, 3]
             h2 = torch.bitwise_xor(mixed[:, 0], mixed[:, 1])  # order-2 bigram
             h3 = torch.bitwise_xor(h2, mixed[:, 2])  # order-3 trigram
-            ids2 = (h2[:, None] % primes[None, :8]) + offsets[None, :8]
-            ids3 = (h3[:, None] % primes[None, 8:]) + offsets[None, 8:]
-            all_ids = torch.cat((ids2, ids3), dim=-1)[:, h0:h1] - offsets[h0]  # [T, local_heads]
+            h_local = torch.where(is_trigram[None, :], h3[:, None], h2[:, None])  # [T, local_heads]
+            all_ids = (h_local % local_primes[None, :]) + local_offsets[None, :]  # [T, local_heads]
             all_ids = torch.where(active_engram[:, None], all_ids, -1)
             hashes_buf.copy_(all_ids)
             publish_requests(hashes_buf, mailbox, self.sequence)
