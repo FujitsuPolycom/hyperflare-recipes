@@ -60,7 +60,16 @@ from .config import (
     prefill_dense_activation_mode,
 )
 from .indexer import IndexScratch, PreparedCompressedIndexer
-from .rotary import rotary_tail_inplace, warmup_rotary_tail_inplace
+from .rotary import (
+    rotary_1d,
+    rotary_kv_pack,
+    rotary_tail_copy,
+    rotary_tail_inplace,
+    warmup_rotary_1d,
+    warmup_rotary_kv_pack,
+    warmup_rotary_tail_copy,
+    warmup_rotary_tail_inplace,
+)
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
 
 QK_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM  # 256
@@ -559,6 +568,9 @@ class PreparedSparseAttention:
             examples=examples,
         )
 
+        rope_decl = scratch.projected_fused[: tokens * QK_ROPE_HEAD_DIM].view(tokens, QK_ROPE_HEAD_DIM)
+        warmup_rotary_1d(proj_buf[:, Q_LORA_RANK + KV_LORA_RANK : _QKV_BASE_WIDTH], rope_decl, rope_decl, rope_decl)
+        warmup_rotary_tail_copy(scratch.q_sparse, scratch.q_abs_sparse, rope_decl, rope_decl, src_offset=QK_NOPE_HEAD_DIM, dst_offset=KV_LORA_RANK)
         self.cache_writer = PreparedGlmNsaLatentCacheWriter(
             scratch.kv_nope,
             scratch.projected_fused[: tokens * QK_ROPE_HEAD_DIM].view(tokens, QK_ROPE_HEAD_DIM),
@@ -648,27 +660,25 @@ class PreparedSparseAttention:
             cos, sin = self.rotary.cos_sin(rotary_positions(m), indexed=True, dtype=dtype)
         else:
             cos, sin = cos_sin
-        k_rope = self.rotary.apply(k_rope_raw, cos, sin)
+        k_rope = torch.empty((tokens, QK_ROPE_HEAD_DIM), dtype=dtype, device=source.device)
+        rotary_1d(k_rope_raw, k_rope, cos, sin)
 
         # Pack and write 656-byte GLM_NSA records directly into paged latent storage.
         if sparse_slots is None:
             live, token_slots, visible = prepare_sparse_slots(m)
         else:
             live, token_slots, visible = sparse_slots
-        self.cache_writer(kv_nope, k_rope.contiguous(), token_slots, cache=self.cache)
+        self.cache_writer(kv_nope, k_rope, token_slots, cache=self.cache)
         del kv_nope, k_rope
 
         q_raw = self.q_b(q_resid).view(tokens, self.num_heads, QK_HEAD_DIM)
-        q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
-        q_rope_rot = self.rotary.apply(q_rope, cos, sin)
         q_absorbed = torch.empty((tokens, self.num_heads, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
-        q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
-        del q_rope_rot
+        rotary_tail_copy(q_raw, q_absorbed, cos, sin, QK_NOPE_HEAD_DIM, KV_LORA_RANK)
         self.query_absorption(
-            q_nope.transpose(0, 1),
+            q_raw[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
             output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
         )
-        del q_raw, q_nope, q_rope
+        del q_raw
 
         physical, selected_lengths, pending_record, pools = self.indexer(
             source,
@@ -985,6 +995,10 @@ class PreparedSlidingAttention:
             ).functional(session=session)
             return
 
+        kv_decl_w = scratch.projected_fused[: tokens * SWA_RECORD_WIDTH].view(tokens, SWA_RECORD_WIDTH)
+        rope_decl_w = scratch.projected_fused[: tokens * QK_ROPE_HEAD_DIM].view(tokens, QK_ROPE_HEAD_DIM)
+        warmup_rotary_kv_pack(scratch.kv_nope, proj_buf[:, Q_LORA_RANK + KV_LORA_RANK : _QKV_BASE_WIDTH], kv_decl_w, rope_decl_w, rope_decl_w)
+        warmup_rotary_tail_copy(scratch.q_swa, scratch.q_abs_swa, rope_decl_w, rope_decl_w, src_offset=QK_NOPE_HEAD_DIM, dst_offset=KV_LORA_RANK)
         self.kv_b_proj = None
         self.unabsorbed_attention = None
         absorb_w, expand_w, batched_cls = split_kv_b_weights(
@@ -1115,9 +1129,9 @@ class PreparedSlidingAttention:
             cos, sin = self.rotary.cos_sin(rotary_positions(m), indexed=False, dtype=dtype)
         else:
             cos, sin = cos_sin
-        k_rope = self.rotary.apply(k_rope_raw, cos, sin)
-        kv_record = torch.cat((kv_nope, k_rope), dim=-1).contiguous()  # [T, 576] BF16
-        del kv_nope, k_rope
+        kv_record = torch.empty((tokens, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
+        rotary_kv_pack(kv_nope, k_rope_raw, kv_record, cos, sin)
+        del kv_nope
 
         q_raw = self.q_b(q_resid).view(tokens, self.num_heads, QK_HEAD_DIM)
         del q_resid
@@ -1192,16 +1206,13 @@ class PreparedSlidingAttention:
             output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
             return output, commit_record, None
 
-        q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
-        q_rope_rot = self.rotary.apply(q_rope, cos, sin)
         q_absorbed = torch.empty((tokens, self.num_heads, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
-        q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
-        del q_rope_rot
+        rotary_tail_copy(q_raw, q_absorbed, cos, sin, QK_NOPE_HEAD_DIM, KV_LORA_RANK)
         self.query_absorption(
-            q_nope.transpose(0, 1),
+            q_raw[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
             output=q_absorbed[:, :, :KV_LORA_RANK].transpose(0, 1),
         )
-        del q_raw, q_nope, q_rope
+        del q_raw
 
         if self.mode == "prefill" or self.use_direct_verify:
             attended = self.attention(q_absorbed, kv_record, m, window=self.window)

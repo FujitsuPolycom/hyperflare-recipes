@@ -56,8 +56,8 @@ def dense_activation_mode(session) -> str:
 # verification, those same large projections (>= 14M weights) use auto mode so B=1/2
 # (M <= 16) stay in exact W8A16 TC-GEMV while B=4/6/8 (M = 32..64) unlock W8A8 FP8
 # Tensor Cores instead of hitting the W8A16 GEMV cliff.
-_PREFILL_W8A8_MIN_WEIGHT_ELEMENTS = 14_000_000
-_VERIFY_AUTO_W8A8_MIN_WEIGHT_ELEMENTS = 14_000_000
+_PREFILL_W8A8_MIN_WEIGHT_ELEMENTS = 6_000_000
+_VERIFY_AUTO_W8A8_MIN_WEIGHT_ELEMENTS = 12_000_000
 
 
 def prefill_dense_activation_mode(session, *, mode: str, weight) -> str:

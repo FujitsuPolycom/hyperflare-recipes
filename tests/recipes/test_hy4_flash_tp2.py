@@ -760,3 +760,129 @@ def test_online_mxfp8_default_scope_protects_dsa_o_proj_and_phase3_export_cli(tm
         cfg = PreparationConfig(parameters=params, devices=(0, 0), hosts=("10.10.0.1", "10.10.0.2"))
         assert cfg.speculative_widths == (1, 2, 3, 4, 5, 6, 8)
         assert cfg.roce_ring is False and cfg.roce_chain is False
+
+
+def test_wave3_patch06_fused_sigmoid_mul_mxfp8_available_and_wired():
+    """Verify Patch 06 exposes FusedSigmoidMulMxfp8Kernel (0 SMEM) and dense_epilogues sees it."""
+    from b12x.quantization import mxfp8 as b12x_mxfp8
+    from b12x.quantization.mxfp8 import FusedSigmoidMulMxfp8Kernel
+
+    assert b12x_mxfp8.SUPPORTS_FUSED_SIGMOID_MUL_MXFP8 is True
+    for width in (4096, 8192):
+        k = FusedSigmoidMulMxfp8Kernel(max_m=8192, width=width, pos_dtype="i64")
+        assert k.smem_bytes() == 0
+        assert k.width == width
+
+
+def test_wave3_patch07_tp2_w8a8_threshold_restores_sharded_swa_and_dsa():
+    """Verify Patch 07 restores W8A8 prefill (>=6M) and verify-auto (>=12M) on Full-TP2 sharded shapes."""
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.recipes.hy4_flash.config import prefill_dense_activation_mode
+
+    class _FakeMXFP8(MXFP8LinearWeight):
+        def __init__(self, n, k):
+            self._n = n
+            self._k = k
+
+        @property
+        def out_features(self):
+            return self._n
+
+        @property
+        def in_features(self):
+            return self._k
+
+    sess = SimpleNamespace(native_dense_activations=False)
+    swa_qb_tp2 = _FakeMXFP8(8192, 1024)       # 8.39M -> prefill quantized, verify a16
+    swa_kvb_tp2 = _FakeMXFP8(14336, 512)      # 7.34M -> prefill quantized, verify a16
+    dsa_oproj_tp2 = _FakeMXFP8(3072, 4096)    # 12.58M -> prefill quantized, verify auto
+    swa_oproj_tp2 = _FakeMXFP8(3072, 8192)    # 25.17M -> prefill quantized, verify auto
+    shared_dn_tp2 = _FakeMXFP8(3072, 768)     # 2.36M -> a16 everywhere
+
+    for w in (swa_qb_tp2, swa_kvb_tp2, dsa_oproj_tp2, swa_oproj_tp2):
+        assert prefill_dense_activation_mode(sess, mode="prefill", weight=w) == "quantized"
+        assert prefill_dense_activation_mode(sess, mode="decode", weight=w) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=shared_dn_tp2) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=swa_qb_tp2) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=swa_kvb_tp2) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=dsa_oproj_tp2) == "auto"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=swa_oproj_tp2) == "auto"
+
+
+def test_wave3_patch08_fused_rotary_ops_and_c4_indexer_parity():
+    """Verify Patch 08 fused rotary custom ops match InterleavedMRoPE bit-exact and C4 Triton kernels exist."""
+    from hyperflare_recipes.recipes.hy4_flash import indexer, rotary
+
+    torch.manual_seed(2026)
+    tokens, heads = 5, 16
+    kv_nope = torch.randn(tokens, KV_LORA_RANK, dtype=torch.bfloat16)
+    k_rope = torch.randn(tokens, QK_ROPE_HEAD_DIM, dtype=torch.bfloat16)
+    q_raw = torch.randn(tokens, heads, QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM, dtype=torch.bfloat16)
+    cos = torch.randn(tokens, QK_ROPE_HEAD_DIM, dtype=torch.bfloat16)
+    sin = torch.randn(tokens, QK_ROPE_HEAD_DIM, dtype=torch.bfloat16)
+
+    # 1. rotary_1d bit-exact match.
+    k_out = torch.empty_like(k_rope)
+    rotary.rotary_1d(k_rope, k_out, cos, sin)
+    assert torch.equal(k_out, rotary.InterleavedMRoPE.apply(k_rope, cos, sin))
+
+    # 2. rotary_kv_pack bit-exact match.
+    kv_out = torch.empty((tokens, KV_LORA_RANK + QK_ROPE_HEAD_DIM), dtype=torch.bfloat16)
+    rotary.rotary_kv_pack(kv_nope, k_rope, kv_out, cos, sin)
+    kv_ref = torch.cat((kv_nope, rotary.InterleavedMRoPE.apply(k_rope, cos, sin)), dim=-1)
+    assert torch.equal(kv_out, kv_ref)
+
+    # 3. rotary_tail_copy bit-exact match.
+    q_abs = torch.zeros((tokens, heads, KV_LORA_RANK + QK_ROPE_HEAD_DIM), dtype=torch.bfloat16)
+    rotary.rotary_tail_copy(q_raw, q_abs, cos, sin, QK_NOPE_HEAD_DIM, KV_LORA_RANK)
+    q_rot_ref = rotary.InterleavedMRoPE.apply(q_raw[:, :, QK_NOPE_HEAD_DIM:], cos, sin)
+    assert torch.equal(q_abs[:, :, KV_LORA_RANK:], q_rot_ref)
+
+    # 4. C4 indexer Triton kernels are wired in indexer.py.
+    assert callable(indexer._select_c4_pools_op) and callable(indexer._compact_physical_topk_op)
+
+
+def test_wave3_prefill_chunk_size_8192_and_4096_cli_and_planner(tmp_path):
+    """Verify both --prefill-chunk-size 4096 and 8192 work cleanly in CLI, planner, and indexer slicing."""
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from hyperflare_recipes.recipes import recipes, resolve
+    from hyperflare_recipes.recipes.hy4_flash.indexer import INDEXER_QUERY_ROWS
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model = resolve("hy4-flash-nvfp4")
+
+    for chunk in (4096, 8192):
+        args = parse_args(
+            [
+                "export", "hy4-flash-nvfp4",
+                "--gpus", "0,1",
+                "--max-concurrency", "32",
+                "--prefill-chunk-size", str(chunk),
+                "--image-concurrency", "4",
+                "--mtp-draft-tokens", "7",
+                "--speculative-token-capacity", "64",
+                "--lm-head-quantization", "mxfp8",
+                "--online-mxfp8",
+                "--swa-kv-quantization", "mxfp8",
+                "--expert-scale-compression", "csf",
+                "--shard-draft",
+                "--draft-body-quantization", "mxfp8",
+                "--draft-head-quantization", "nvfp4",
+                "--shard-engram",
+                "--host-embedding",
+            ],
+            recipes=recipes(),
+        )
+        params = preparation.resolve_parameters(model, args, configuration)
+        assert params.prefill_chunk == chunk
+        cfg = PreparationConfig(parameters=params, devices=(0, 0), hosts=("10.10.0.1", "10.10.0.2"))
+        assert cfg.prefill_chunk_size == chunk
+        assert cfg.prefill_capacities[-1] == chunk
+        slices = tuple((s, min(chunk, s + INDEXER_QUERY_ROWS)) for s in range(0, chunk, INDEXER_QUERY_ROWS))
+        assert len(slices) == chunk // INDEXER_QUERY_ROWS
+        assert all(e - s == INDEXER_QUERY_ROWS for s, e in slices)

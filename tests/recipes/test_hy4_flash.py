@@ -2102,7 +2102,7 @@ def test_hy4_flash_prefill_and_verify_dense_activation_mode():
     tiny = _FakeMXFP8(512, 512)  # 0.26M
 
     assert prefill_dense_activation_mode(sess, mode="prefill", weight=shared_dn) == "a16"
-    assert prefill_dense_activation_mode(sess, mode="prefill", weight=sparse_qb) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=sparse_qb) == "quantized"
     assert prefill_dense_activation_mode(sess, mode="prefill", weight=swa_oproj) == "quantized"
     assert prefill_dense_activation_mode(sess, mode="prefill", weight=tiny) == "a16"
 

@@ -29,6 +29,119 @@ from .config import (
     QK_ROPE_HEAD_DIM,
 )
 from .pool import INDEX_PAGE_RECORDS, PAGE_TOKENS
+import triton
+import triton.language as tl
+from ignition.preparation.triton import warmup_triton
+from .rotary import rotary_tail_inplace, warmup_rotary_tail_inplace
+
+
+@triton.jit
+def _select_c4_pools_kernel(
+    PRIOR_POOLS_PTR,
+    PRIOR_SCORES_PTR,
+    POS_PTR,
+    OUT_POOLS_PTR,
+    stride_pp,
+    stride_ps,
+    stride_op,
+    GROUP_TOPK: tl.constexpr,
+    POOL_SIZE: tl.constexpr,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    pos = tl.load(POS_PTR + pid_t).to(tl.int64)
+    live = pos >= 0
+    safe_pos = tl.maximum(pos, 0)
+    group_id = safe_pos // POOL_SIZE
+    completes = live & ((safe_pos & (POOL_SIZE - 1)) == (POOL_SIZE - 1))
+    evict = live & (group_id >= GROUP_TOPK)
+
+    cols = tl.arange(0, GROUP_TOPK)
+    p_vals = tl.load(PRIOR_POOLS_PTR + pid_t * stride_pp + cols)
+    s_vals = tl.load(PRIOR_SCORES_PTR + pid_t * stride_ps + cols).to(tl.float32)
+    safe_s = tl.where(p_vals >= 0, s_vals, float("-inf"))
+    min_col = tl.argmin(safe_s, axis=0)
+    last_pool = tl.load(PRIOR_POOLS_PTR + pid_t * stride_pp + (GROUP_TOPK - 1))
+
+    out_vals = tl.where(evict & (cols == min_col), last_pool, p_vals)
+    own_col = tl.minimum(group_id, GROUP_TOPK - 1).to(tl.int32)
+    replace_val = tl.where(completes, group_id.to(tl.int32), -1)
+    should_write = completes | evict
+    out_vals = tl.where(should_write & (cols == own_col), replace_val, out_vals)
+    tl.store(OUT_POOLS_PTR + pid_t * stride_op + cols, out_vals)
+
+
+@triton.jit
+def _compact_physical_topk_kernel(
+    PHYS_IN_PTR,
+    SEL_LEN_IN_PTR,
+    POS_PTR,
+    PHYS_OUT_PTR,
+    SEL_LEN_OUT_PTR,
+    stride_pi,
+    stride_po,
+    TOPK: tl.constexpr,
+    POOL_SIZE: tl.constexpr,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    pos = tl.load(POS_PTR + pid_t).to(tl.int64)
+    live = pos >= 0
+    safe_pos = tl.maximum(pos, 0)
+    group_id = safe_pos // POOL_SIZE
+    completes = live & ((safe_pos & (POOL_SIZE - 1)) == (POOL_SIZE - 1))
+    overflow_tail = live & (group_id >= (TOPK // POOL_SIZE)) & (~completes)
+
+    in_row = PHYS_IN_PTR + pid_t * stride_pi
+    out_row = PHYS_OUT_PTR + pid_t * stride_po
+    for blk in tl.static_range(0, TOPK, 512):
+        offs = blk + tl.arange(0, 512)
+        if blk + 512 < TOPK:
+            vals = tl.load(in_row + offs)
+            tl.store(out_row + offs, vals)
+        else:
+            in_tail = overflow_tail & (offs >= (TOPK - POOL_SIZE))
+            tail_idx = offs - (TOPK - POOL_SIZE)
+            is_pad_slot = in_tail & (tail_idx == (POOL_SIZE - 1))
+            src_offs = tl.where(in_tail & (~is_pad_slot), TOPK + tail_idx, offs)
+            vals = tl.load(in_row + src_offs, mask=~is_pad_slot, other=-1)
+            vals = tl.where(is_pad_slot, -1, vals)
+            tl.store(out_row + offs, vals)
+
+    cur_len = tl.load(SEL_LEN_IN_PTR + pid_t)
+    tl.store(SEL_LEN_OUT_PTR + pid_t, tl.where(overflow_tail, cur_len - POOL_SIZE, cur_len))
+
+
+@torch.library.custom_op("flare::hy4_select_c4_pools", mutates_args=("out_pools",))
+def _select_c4_pools_op(prior_pools: torch.Tensor, prior_scores: torch.Tensor, positions: torch.Tensor, out_pools: torch.Tensor, group_topk: int, pool_size: int) -> None:
+    tokens = prior_pools.shape[0]
+    if tokens == 0:
+        return
+    _select_c4_pools_kernel[(tokens,)](
+        prior_pools, prior_scores, positions, out_pools,
+        prior_pools.stride(0), prior_scores.stride(0), out_pools.stride(0),
+        GROUP_TOPK=group_topk, POOL_SIZE=pool_size, num_warps=4,
+    )
+
+
+@_select_c4_pools_op.register_fake
+def _fake_select_c4_pools_op(prior_pools, prior_scores, positions, out_pools, group_topk, pool_size):
+    pass
+
+
+@torch.library.custom_op("flare::hy4_compact_physical_topk", mutates_args=("phys_out", "sel_len_out"))
+def _compact_physical_topk_op(phys_in: torch.Tensor, sel_len_in: torch.Tensor, positions: torch.Tensor, phys_out: torch.Tensor, sel_len_out: torch.Tensor, topk: int, pool_size: int) -> None:
+    tokens = phys_in.shape[0]
+    if tokens == 0:
+        return
+    _compact_physical_topk_kernel[(tokens,)](
+        phys_in, sel_len_in, positions, phys_out, sel_len_out,
+        phys_in.stride(0), phys_out.stride(0),
+        TOPK=topk, POOL_SIZE=pool_size, num_warps=4,
+    )
+
+
+@_compact_physical_topk_op.register_fake
+def _fake_compact_physical_topk_op(phys_in, sel_len_in, positions, phys_out, sel_len_out, topk, pool_size):
+    pass
 
 # Bound per-launch prefill indexer score workspace (~512 MiB at 1M context) while cutting
 # selector launches 4x over 512-row slicing; fits within the 1,152 MiB prefill4096 graph pool peak.
@@ -157,6 +270,10 @@ def select_c4_pools(
     Column ``group_topk - 1`` receives the own group on completing tokens (``pos % 4 == 3``)
     and ``-1`` otherwise so partial-tail expansion fits within ``INDEX_TOPK`` tokens.
     """
+    if prior_pools.is_cuda and group_topk == GROUP_TOPK and pool_size == INDEX_KPOOL:
+        pools = torch.empty_like(prior_pools)
+        _select_c4_pools_op(prior_pools, prior_scores, positions, pools, group_topk, pool_size)
+        return pools
     live = positions >= 0
     safe_pos = positions.clamp_min(0)
     group_id = safe_pos // pool_size
@@ -198,6 +315,11 @@ def compact_physical_topk(
     ``topk - pool_size .. topk - 1``. Move those resolved tail slots into the hole prefix and
     adjust ``selected_lengths`` so sparse MLA attends every valid prior pool plus the live tail.
     """
+    if physical.is_cuda and topk == INDEX_TOPK and pool_size == INDEX_KPOOL:
+        physical_topk = torch.empty((physical.shape[0], topk), dtype=physical.dtype, device=physical.device)
+        lengths = torch.empty_like(selected_lengths)
+        _compact_physical_topk_op(physical, selected_lengths, positions, physical_topk, lengths, topk, pool_size)
+        return physical_topk, lengths
     live = positions >= 0
     safe_pos = positions.clamp_min(0)
     group_id = safe_pos // pool_size
@@ -380,6 +502,23 @@ class PreparedCompressedIndexer:
             "block_stride_rows": PAGE_TOKENS,
             "num_cache_blocks": self.index_cache.shape[0],
         }
+        if scratch.prior_pools.is_cuda and not isinstance(scratch.prior_pools, torch._subclasses.FakeTensor) and tokens > 0:
+            warmup_triton(
+                _select_c4_pools_kernel,
+                (scratch.prior_pools, scratch.prior_scores, metadata.positions, scratch.pools,
+                 scratch.prior_pools.stride(0), scratch.prior_scores.stride(0), scratch.pools.stride(0),
+                 GROUP_TOPK, INDEX_KPOOL),
+                (tokens,), num_warps=4,
+            )._init_handles()
+            warmup_triton(
+                _compact_physical_topk_kernel,
+                (scratch.physical, scratch.selected_lengths, metadata.positions, scratch.physical_topk, scratch.selected_lengths,
+                 scratch.physical.stride(0), scratch.physical_topk.stride(0),
+                 INDEX_TOPK, INDEX_KPOOL),
+                (tokens,), num_warps=4,
+            )._init_handles()
+            rope_dummy = torch.zeros((tokens, QK_ROPE_HEAD_DIM), dtype=source.dtype, device=device)
+            warmup_rotary_tail_inplace(scratch.query, rope_dummy, rope_dummy, offset=INDEX_HEAD_DIM - QK_ROPE_HEAD_DIM)
         self.expand_plan = sparse_mla.plan_pooled_selection(
             device=device,
             max_rows=tokens,
@@ -534,9 +673,8 @@ class PreparedCompressedIndexer:
         # 3. Project query + trailing-64 interleaved 3D M-RoPE and select top-511 prior groups.
         query = self.query_projection(query_residual).view(tokens, INDEX_HEADS, INDEX_HEAD_DIM)
         q_cos, q_sin = self.rotary.cos_sin(rope_pos3, indexed=True, dtype=dtype) if q_cos_sin is None else q_cos_sin
-        q_pass, q_rot = query.split((nope_dim, QK_ROPE_HEAD_DIM), dim=-1)
-        q_rot = self.rotary.apply(q_rot, q_cos, q_sin)
-        rotated_q = torch.cat((q_pass, q_rot), dim=-1).contiguous()
+        rotary_tail_inplace(query, q_cos, q_sin, nope_dim)
+        rotated_q = query
 
         head_weights = (
             self.head_weight_projection(source) if head_weights_raw is None else head_weights_raw.contiguous()
