@@ -25,7 +25,7 @@ from .attention import (
     prepare_swa_plan,
     swa_stage_tokens,
 )
-from .config import HC_MULT, HIDDEN_SIZE, INDEX_TOPK, SWA_WINDOW, VOCABULARY
+from .config import ENGRAM_HEADS, HC_MULT, HIDDEN_SIZE, INDEX_TOPK, SPARSE_HEADS, SWA_HEADS, SWA_WINDOW, VOCABULARY
 from .engram import EngramScratch, PreparedEngram, PreparedTableRequests
 from .indexer import expand_pooled_topk_to_logical_tokens
 from .moe import MoEScratch, PreparedDenseMLP, PreparedLatentMoE
@@ -65,12 +65,18 @@ class Scratch:
         shard,
         ring_layers: int = 0,
         logits_dtype: torch.dtype | None = None,
+        sparse_heads: int = SPARSE_HEADS,
+        swa_heads: int = SWA_HEADS,
+        dense_width: int = 13824,
+        shared_dim: int = 1536,
+        engram_heads: int = ENGRAM_HEADS,
     ) -> Scratch:
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)
 
         resolved_logits_dtype = cls.logits_dtype if logits_dtype is None else logits_dtype
-        _, local_vocab = shard.padded_partition(VOCABULARY, alignment=64)
+        first, last = shard.padded_partition(VOCABULARY, alignment=64)
+        local_vocab = last - first
         ring_staging = (
             zeros(
                 ring_layers,
@@ -88,9 +94,11 @@ class Scratch:
             head_streams=zeros(samples, HC_MULT, HIDDEN_SIZE),
             head_hc_mixes=zeros(samples, HC_MULT, dtype=torch.float32),
             normalized=zeros(tokens, HIDDEN_SIZE),
-            engram=EngramScratch.allocate(tokens, device),
-            attention=AttentionScratch.allocate(tokens, rows, max_query_tokens, device),
-            moe=MoEScratch.allocate(tokens, device),
+            engram=EngramScratch.allocate(tokens, device, local_heads=engram_heads),
+            attention=AttentionScratch.allocate(
+                tokens, rows, max_query_tokens, device, sparse_heads=sparse_heads, swa_heads=swa_heads
+            ),
+            moe=MoEScratch.allocate(tokens, device, dense_width=dense_width, shared_dim=shared_dim),
             hidden=zeros(samples, HIDDEN_SIZE),
             local_logits=zeros(samples, local_vocab, dtype=resolved_logits_dtype),
             logits=zeros(samples, VOCABULARY, dtype=resolved_logits_dtype),
@@ -144,9 +152,11 @@ class PreparedLayer:
         session,
         name: str,
         workspace,
+        runtime=None,
         coordinator=None,
         max_cache_pages: int | None = None,
         examples: dict | None = None,
+        full_tp2: bool = False,
     ):
         config = pool.config
         text = config.text
@@ -167,6 +177,7 @@ class PreparedLayer:
                 session=session,
                 name=f"{name}.engram",
                 workspace=workspace,
+                runtime=runtime,
                 coordinator=coordinator,
             )
 
@@ -199,6 +210,8 @@ class PreparedLayer:
                 workspace=workspace,
                 max_cache_pages=max_cache_pages,
                 examples=examples,
+                runtime=runtime,
+                coordinator=coordinator,
             )
         else:
             self.attention = PreparedSlidingAttention(
@@ -216,6 +229,8 @@ class PreparedLayer:
                 name=f"{name}.attention",
                 workspace=workspace,
                 examples=examples,
+                runtime=runtime,
+                coordinator=coordinator,
             )
 
         if config.is_sparse_mlp(index):
@@ -231,6 +246,9 @@ class PreparedLayer:
                 name=f"{name}.moe",
                 workspace=workspace,
                 num_valid_tokens=metadata.live_counts[:1],
+                runtime=runtime,
+                coordinator=coordinator,
+                fuse_shared_reduce=full_tp2,
             )
         else:
             self.mlp_output_gain = weights.mlp.post_fc2_norm
@@ -244,6 +262,9 @@ class PreparedLayer:
                 session=session,
                 name=f"{name}.mlp",
                 workspace=workspace,
+                runtime=runtime,
+                coordinator=coordinator,
+                sharded=full_tp2,
             )
 
     def rebind_pages(self) -> None:
@@ -386,6 +407,11 @@ class PreparedDecoder:
             self.staging_shape = tuple(self.window_commit.staging.shape)
             self.window_commit.functional()
 
+        full_tp2 = bool(
+            weights.layers
+            and weights.layers[0].attention.get("sharded_heads", False)
+            and runtime is not None
+        )
         self.layers = tuple(
             PreparedLayer(
                 index,
@@ -399,9 +425,11 @@ class PreparedDecoder:
                 session=session,
                 name=f"{name}.layer{index}",
                 workspace=workspace,
+                runtime=runtime,
                 coordinator=coordinator,
                 max_cache_pages=max_cache_pages,
                 examples=examples,
+                full_tp2=full_tp2,
             )
             for index, layer_weights in enumerate(weights.layers)
         )

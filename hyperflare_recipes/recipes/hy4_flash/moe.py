@@ -24,6 +24,7 @@ from hyperflare_recipes.components.expert_overlap import (
     session_autotune_enabled,
     weight_format_signature,
 )
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
@@ -42,8 +43,10 @@ class MoEScratch:
     router: RouterScratch
     latent_in: torch.Tensor
     latent_out: torch.Tensor
+    latent_reduced: torch.Tensor
     routed_out: torch.Tensor
     combined: torch.Tensor
+    combined_reduced: torch.Tensor
     output: torch.Tensor
 
     @classmethod
@@ -59,8 +62,10 @@ class MoEScratch:
             router=RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k),
             latent_in=zeros(tokens, latent_dim),
             latent_out=zeros(tokens, latent_dim),
+            latent_reduced=zeros(tokens, latent_dim),
             routed_out=zeros(tokens, HIDDEN_SIZE),
             combined=zeros(tokens, HIDDEN_SIZE),
+            combined_reduced=zeros(tokens, HIDDEN_SIZE),
             output=zeros(tokens, HIDDEN_SIZE),
         )
 
@@ -72,17 +77,20 @@ class MoEScratch:
             router=self.router.rows(tokens),
             latent_in=self.latent_in[:tokens],
             latent_out=self.latent_out[:tokens],
+            latent_reduced=self.latent_reduced[:tokens],
             routed_out=self.routed_out[:tokens],
             combined=self.combined[:tokens],
+            combined_reduced=self.combined_reduced[:tokens],
             output=self.output[:tokens],
         )
 
 
 class PreparedDenseMLP:
-    """Layer-0 dense SwiGLU FFN closed with ``post_fc2_norm``."""
+    """Layer-0 dense SwiGLU FFN closed with ``post_fc2_norm`` (with optional Full-TP2 AllReduce)."""
 
     def __init__(self, weights, source: torch.Tensor, scratch: MoEScratch, *, eps: float,
-                 session, name: str, workspace, mode: str = "decode", apply_post_norm: bool = True):
+                 session, name: str, workspace, mode: str = "decode", apply_post_norm: bool = True,
+                 runtime=None, coordinator=None, sharded: bool = False):
         self.mlp = PreparedMLP(
             source,
             weights.mlp,
@@ -95,9 +103,21 @@ class PreparedDenseMLP:
             round_silu=False,
             activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights.mlp.gate_up),
         ).functional(session=session)
+        self.reduction = (
+            PreparedAllReduce(
+                scratch.dense_mlp.output,
+                scratch.combined_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.mlp_reduce",
+            ).functional(session=session)
+            if (sharded and runtime is not None)
+            else None
+        )
         self.post_norm = (
             PreparedRMSNorm(
-                scratch.dense_mlp.output,
+                scratch.combined_reduced if self.reduction is not None else scratch.dense_mlp.output,
                 weights.post_fc2_norm,
                 scratch.output,
                 eps=eps,
@@ -110,6 +130,8 @@ class PreparedDenseMLP:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         out = self.mlp(x)
+        if self.reduction is not None:
+            out = self.reduction(out)
         return out if self.post_norm is None else self.post_norm(out)
 
 
@@ -118,9 +140,11 @@ class PreparedLatentMoE:
 
     def __init__(self, weights, source: torch.Tensor, scratch: MoEScratch, *, config, mode: str,
                  session, name: str, workspace, apply_combine_norm: bool = True,
-                 num_valid_tokens: torch.Tensor | None = None):
+                 num_valid_tokens: torch.Tensor | None = None,
+                 runtime=None, coordinator=None, fuse_shared_reduce: bool = False):
         text = config.text
         eps = float(text["rms_norm_eps"])
+        self._fuse_shared_reduce = bool(fuse_shared_reduce and runtime is not None)
         self.router_proj = UnquantizedProjection(
             source,
             weights.router,
@@ -153,9 +177,10 @@ class PreparedLatentMoE:
             and isinstance(weights.down_proj, MXFP8LinearWeight)
             and isinstance(weights.shared.gate_up, MXFP8LinearWeight)
         )
-        autotune_overlap = session_autotune_enabled(session)
+        autotune_overlap = session_autotune_enabled(session) and runtime is None
         overlap_eligible = (
             not self._shared_encoded
+            and runtime is None
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
             and (
@@ -265,8 +290,24 @@ class PreparedLatentMoE:
             a4_prefill_terms=a4_terms,
             reserve_sms=0,
         )
+        # Minimal-TP2: reduce the 1536-wide routed latent before replicated up_proj (shared expert replicated).
+        # Full-TP2 (fuse_shared_reduce=True): because up_proj is purely linear with no pre-norm or bias,
+        # up_proj(L0 + L1) + (S0 + S1) == (up_proj(L0) + S0) + (up_proj(L1) + S1). We skip the latent
+        # reduction, sum up_proj(routed_local) + shared_local locally, and run one [M, 3072] AllReduce.
+        self.reduction = (
+            PreparedAllReduce(
+                scratch.latent_out,
+                scratch.latent_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.experts_reduce",
+            )
+            if (runtime is not None and not self._fuse_shared_reduce)
+            else None
+        )
         self.up_proj = prepare_projection(
-            scratch.latent_out,
+            scratch.latent_reduced if self.reduction is not None else scratch.latent_out,
             weights.up_proj,
             scratch.routed_out,
             session=session,
@@ -274,12 +315,24 @@ class PreparedLatentMoE:
             workspace=workspace,
             activation_mode=dense_mode,
         )
+        self.combined_reduction = (
+            PreparedAllReduce(
+                scratch.combined,
+                scratch.combined_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.combined_reduce",
+            )
+            if self._fuse_shared_reduce
+            else None
+        )
         self._overlap_owner = None
         self.concurrent_shared = None
         self.shared_expert_schedule = SHARED_EXPERT_SCHEDULE_SERIAL
         self.combine_norm = (
             PreparedRMSNorm(
-                scratch.combined,
+                scratch.combined_reduced if self.combined_reduction is not None else scratch.combined,
                 weights.combine_norm,
                 scratch.output,
                 eps=eps,
@@ -355,7 +408,11 @@ class PreparedLatentMoE:
         self.router.functional(session=session)
         self.down_proj.functional(session=session)
         self.experts.functional(session=session)
+        if self.reduction is not None:
+            self.reduction.functional(session=session)
         self.up_proj.functional(session=session)
+        if self.combined_reduction is not None:
+            self.combined_reduction.functional(session=session)
         if self._shared_encoded:
             self.shared_gate_up.functional(session=session)
             self.shared_down.functional(session=session)
@@ -395,12 +452,17 @@ class PreparedLatentMoE:
             router_logits=router_logits,
             selected_logits=route.selected_logits,
         )
+        if self.reduction is not None:
+            routed_latent = self.reduction(routed_latent)
         routed = self.up_proj(routed_latent)
         shared = (
             self.shared(x)
             if pending is None
             else overlap.finish(pending, routed, launch_order=launch_order)
         )
+        if self.combined_reduction is not None:
+            combined = self.combined_reduction(torch.add(routed, shared))
+            return combined if self.combine_norm is None else self.combine_norm(combined)
         if self.combine_norm is None:
             return torch.add(routed, shared)
         return self.combine_norm(routed + shared)
@@ -459,6 +521,10 @@ class PreparedLatentMoE:
             router_logits=router_logits,
             selected_logits=route.selected_logits,
         )
+        reduction = getattr(self, "reduction", None)
+        combined_reduction = getattr(self, "combined_reduction", None)
+        if reduction is not None:
+            routed_latent = reduction(routed_latent)
         routed = self.up_proj(routed_latent)
         if not self._shared_encoded:
             shared = (
@@ -466,6 +532,11 @@ class PreparedLatentMoE:
                 if self.concurrent_shared is None
                 else self.concurrent_shared.finish(pending, routed)
             )
+        if combined_reduction is not None:
+            combined = combined_reduction(torch.add(routed, shared))
+            if self.combine_norm is None:
+                return combined, None
+            return self.combine_norm(combined)
         if self.combine_norm is None:
             return routed, shared
         return self.combine_norm(routed + shared)

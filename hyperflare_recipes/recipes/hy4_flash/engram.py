@@ -28,6 +28,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.ihc import row_sum_fp32
 from hyperflare_recipes.components.linear import prepare_projection
 from ignition.components.engram import EngramInputs
@@ -44,7 +45,6 @@ from .config import (
     ENGRAM_HEADS_PER_NGRAM,
     ENGRAM_HEAD_DIM,
     ENGRAM_MAX_NGRAM,
-    ENGRAM_WIDTH,
     HC_MULT,
     HIDDEN_SIZE,
     IMAGE_NEWLINE_TOKEN,
@@ -697,6 +697,11 @@ class Tables:
     timings: ReadinessTimings
     readiness_runtime: object = None
     staged_dir: _StagedEngramDirectory | None = None
+    head_range: tuple[int, int] = (0, ENGRAM_HEADS)
+
+    @property
+    def local_heads(self) -> int:
+        return self.head_range[1] - self.head_range[0]
 
     def close(self, *, release_staged: bool | None = None) -> None:
         # Release CUDA and pinned-host buffer references during Release preparation resources.
@@ -739,11 +744,16 @@ class Tables:
                     dict[int, tuple[FileSource, FileSource]],
                     _StagedEngramDirectory | None,
                 ] | None = None,
-                token_map_info: tuple[tuple[int, ...], int, int] | None = None) -> Tables:
+                token_map_info: tuple[tuple[int, ...], int, int] | None = None,
+                head_range: tuple[int, int] = (0, ENGRAM_HEADS)) -> Tables:
         if engram_quantization not in (None, "nvfp4", "fp8"):
             raise ValueError(
                 f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
             )
+        h0, h1 = head_range
+        if not (0 <= h0 < h1 <= ENGRAM_HEADS):
+            raise ValueError(f"invalid Engram head_range {head_range!r} for {ENGRAM_HEADS} heads")
+        local_heads = h1 - h0
         token_map, pad_id, compressed_vocab = (
             token_map_info if token_map_info is not None else cls.load_token_map(manifest, config)
         )
@@ -777,17 +787,17 @@ class Tables:
                         device,
                         timings=timings,
                         interval=index,
-                        heads=ENGRAM_HEADS,
+                        heads=local_heads,
                         row_bytes=spec.row_bytes,
                         scale_bytes=spec.scale_bytes,
                         canonical_heads=ENGRAM_HEADS,
                     )
                     mailboxes[spec.layer] = host_allocator(
-                        f"engram_{spec.layer}_requests", (tokens * ENGRAM_HEADS + 1,), torch.int64
+                        f"engram_{spec.layer}_requests", (tokens * local_heads + 1,), torch.int64
                     )
                     mailboxes[spec.layer].host_view.zero_()
                 if preloaded_sources is not None:
-                    stage.update(f"{len(specs)} tables")
+                    stage.update(f"{len(specs)} tables ({local_heads}/{ENGRAM_HEADS} heads)")
                 else:
                     total_gib = sum(src.nbytes for pair in sources.values() for src in pair) / (1 << 30)
                     enc_label = "/".join(sorted({spec.encoding for spec in specs}))
@@ -804,6 +814,7 @@ class Tables:
                 sequence=sequence,
                 timings=timings,
                 staged_dir=staged,
+                head_range=(h0, h1),
             )
         except BaseException:
             if staged is not None:
@@ -840,7 +851,7 @@ class Tables:
                             self.sources[spec.layer], (spec.row_bytes, spec.scale_bytes), strict=True
                         )
                     ],
-                    "heads": ENGRAM_HEADS,
+                    "heads": self.local_heads,
                     "weights": f"engram_{spec.layer}_weights",
                     "scales": f"engram_{spec.layer}_scales",
                     "hashes": f"engram_{spec.layer}_hashes",
@@ -902,6 +913,7 @@ class PreparedTableRequests:
         self.token_map = tables.device_token_map
         self.pad_id = tables.pad_token_id
         self.pad_compressed = tables.token_map[tables.pad_token_id]
+        self.head_range = getattr(tables, "head_range", (0, ENGRAM_HEADS))
         self.layer_params = tuple(
             (
                 spec.layer,
@@ -963,13 +975,14 @@ class PreparedTableRequests:
             & (m.token_ids != self.pad_id)
         )
 
+        h0, h1 = self.head_range
         for _, hashes_buf, mailbox, multipliers, primes, offsets in self.layer_params:
             mixed = comp * multipliers[None, :]  # [T, 3]
             h2 = torch.bitwise_xor(mixed[:, 0], mixed[:, 1])  # order-2 bigram
             h3 = torch.bitwise_xor(h2, mixed[:, 2])  # order-3 trigram
             ids2 = (h2[:, None] % primes[None, :8]) + offsets[None, :8]
             ids3 = (h3[:, None] % primes[None, 8:]) + offsets[None, 8:]
-            all_ids = torch.cat((ids2, ids3), dim=-1)  # [T, 16]
+            all_ids = torch.cat((ids2, ids3), dim=-1)[:, h0:h1]  # [T, local_heads]
             all_ids = torch.where(active_engram[:, None], all_ids, -1)
             hashes_buf.copy_(all_ids)
             publish_requests(hashes_buf, mailbox, self.sequence)
@@ -998,18 +1011,20 @@ class EngramScratch:
     kv_proj: torch.Tensor
     key_proj: torch.Tensor
     value_proj: torch.Tensor
+    kv_reduced: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device: torch.device) -> EngramScratch:
+    def allocate(cls, tokens: int, device: torch.device, *, local_heads: int = ENGRAM_HEADS) -> EngramScratch:
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
         kv_proj = zeros(tokens, (HC_MULT + 1) * HIDDEN_SIZE)
         return cls(
-            zeros(tokens, ENGRAM_WIDTH),
+            zeros(tokens, local_heads * ENGRAM_HEAD_DIM),
             kv_proj,
             kv_proj.view(-1)[: tokens * HIDDEN_SIZE].view(tokens, HIDDEN_SIZE),
             kv_proj.view(-1)[tokens * HIDDEN_SIZE : 2 * tokens * HIDDEN_SIZE].view(tokens, HIDDEN_SIZE),
+            zeros(tokens, HIDDEN_SIZE),
         )
 
     def rows(self, tokens: int) -> EngramScratch:
@@ -1018,6 +1033,7 @@ class EngramScratch:
             self.kv_proj[:tokens],
             self.kv_proj.view(-1)[: tokens * HIDDEN_SIZE].view(tokens, HIDDEN_SIZE),
             self.kv_proj.view(-1)[tokens * HIDDEN_SIZE : 2 * tokens * HIDDEN_SIZE].view(tokens, HIDDEN_SIZE),
+            self.kv_reduced[:tokens],
         )
 
 
@@ -1117,7 +1133,8 @@ def _dispatch_heads(weights, scales, hashes, gains, lut, out, global_scale, rows
 
 
 def _decode_heads(weights, scales, hashes, gains, lut, global_scale):
-    rows = ENGRAM_HEADS if hashes.shape[0] > 64 else 1
+    heads = int(hashes.shape[1])
+    rows = heads if hashes.shape[0] > 64 else 1
     return _decode_heads_op(weights, scales, hashes, gains, lut, global_scale, rows)
 
 
@@ -1188,28 +1205,30 @@ class PreparedEngram:
     """Wait for host-staged FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL rows, dequantize, normalize, project, and gate."""
 
     def __init__(self, layer: int, weights: dict, tables: Tables, source: torch.Tensor, metadata, *,
-                 scratch: EngramScratch, session, name: str, workspace, coordinator=None):
+                 scratch: EngramScratch, session, name: str, workspace, runtime=None, coordinator=None):
         tokens = metadata.token_ids.numel()
         self.pad_id = tables.pad_token_id
         spec = next(s for s in tables.specs if s.layer == layer)
         self.encoding = spec.encoding
         self.global_scale = spec.global_scale
+        self.sharded = bool(weights.get("sharded", False))
+        h0, h1 = weights.get("head_range", tables.head_range)
+        self.local_heads = h1 - h0
         self.fp4_lut = (
             persistent_copy(torch.tensor(_FP4_SIGNED_VALUES, dtype=torch.float32, device=source.device))
             if self.encoding == "NVFP4_E4M3_GLOBAL"
             else None
         )
         inp = tables.inputs[layer]
-        self.weights_buf = inp.weights[: tokens * ENGRAM_HEADS]
-        self.scales_buf = inp.scales[: tokens * ENGRAM_HEADS]
+        self.weights_buf = inp.weights[: tokens * self.local_heads]
+        self.scales_buf = inp.scales[: tokens * self.local_heads]
         self.hashes_buf = inp.hashes[:tokens]
         self.event_handle = inp.ready.cuda_event
-        # Hy4-flash is TP=1 only and leaves tables.readiness_runtime as None, so wait directly on the event.
         self.wait = PreparedReadinessWait(inp.timings, inp.interval).functional(session=session)
 
         self.head_norms = persistent_copy(
-            torch.stack([weights[f"lookup_per_head_norms.{h}"] for h in range(ENGRAM_HEADS)], dim=0)
-        )  # [16, 96]
+            torch.stack([weights[f"lookup_per_head_norms.{h}"] for h in range(self.local_heads)], dim=0)
+        )  # [local_heads, 96]
         dense_mode = dense_activation_mode(session)
         if "kv_proj" in weights:
             self.kv_proj = prepare_projection(
@@ -1249,6 +1268,21 @@ class PreparedEngram:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
+        self.kv_reductions = (
+            tuple(
+                PreparedAllReduce(
+                    scratch.key_proj,
+                    scratch.kv_reduced,
+                    runtime=runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name}.kv_reduce{idx}",
+                ).functional(session=session)
+                for idx in range(HC_MULT + 1)
+            )
+            if (self.sharded and runtime is not None)
+            else None
+        )
         self.norm_keys = persistent_copy(
             torch.stack([weights[f"norm_key.{hc}"] for hc in range(HC_MULT)], dim=0)
         )  # [4, 3072]
@@ -1262,7 +1296,7 @@ class PreparedEngram:
 
         if not isinstance(source, torch._subclasses.FakeTensor):
             _dispatch_heads(self.weights_buf, self.scales_buf, self.hashes_buf, self.head_norms, self.fp4_lut,
-                            scratch.embeddings, self.global_scale or 1.0, ENGRAM_HEADS if tokens > 64 else 1,
+                            scratch.embeddings, self.global_scale or 1.0, self.local_heads if tokens > 64 else 1,
                             warmup=True)
             if self.kv_proj is None:
                 keys, values = source, scratch.value_proj
@@ -1293,11 +1327,20 @@ class PreparedEngram:
 
         if self.kv_proj is not None:
             kv = self.kv_proj(flat_emb).view(tokens, HC_MULT + 1, HIDDEN_SIZE)
-            keys_raw = kv[:, :HC_MULT, :]
-            val_raw = kv[:, HC_MULT, :]
+            if self.kv_reductions is not None:
+                reduced = [self.kv_reductions[i](kv[:, i, :].contiguous()) for i in range(HC_MULT + 1)]
+                keys_raw = torch.stack(reduced[:HC_MULT], dim=1)
+                val_raw = reduced[HC_MULT]
+            else:
+                keys_raw = kv[:, :HC_MULT, :]
+                val_raw = kv[:, HC_MULT, :]
         else:
-            keys_raw = torch.stack([proj(flat_emb) for proj in self.key_projs], dim=1)
+            key_list = [proj(flat_emb) for proj in self.key_projs]
             val_raw = self.value_proj(flat_emb)
+            if self.kv_reductions is not None:
+                key_list = [self.kv_reductions[i](k) for i, k in enumerate(key_list)]
+                val_raw = self.kv_reductions[HC_MULT](val_raw)
+            keys_raw = torch.stack(key_list, dim=1)
 
         return _mix_streams(streams, keys_raw, val_raw, self.norm_keys, self.norm_queries,
                             self.unified_pre_gamma, self.branch_scales, metadata.positions,

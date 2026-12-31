@@ -332,29 +332,34 @@ class ExpertPrefillParameters(ParameterGroup):
 
 @dataclass(frozen=True)
 class LMHeadQuantizationParameters(ParameterGroup):
-    """Optional bit-exact BF12 + CSR packing for Hy4-flash vocabulary projection."""
+    """Optional bit-exact BF12 + CSR or MXFP8 packing for Hy4-flash vocabulary projection."""
 
     default_group: ClassVar[str | None] = "advanced options"
 
     lm_head_quantization: str | None = param(
         None,
         flag="--lm-head-quantization",
-        choices=("bf12",),
+        choices=("bf12", "mxfp8"),
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
-        " saves ~183 MiB and accelerates decode and speculative vocabulary projection",
+        help="pack lm_head into bit-exact BF12 + CSR or MXFP8 storage on SM120/SM121;"
+        " saves ~183 MiB (bf12) or ~358 MiB (mxfp8) and accelerates decode/verify vocabulary projection",
         status_label=lambda v: f"lm_head {v}" if v else None,
     )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if self.lm_head_quantization == "bf12":
+        if self.lm_head_quantization in ("bf12", "mxfp8"):
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
-                raise UsageError("--lm-head-quantization bf12 requires SM120 or SM121 GPUs")
+                raise UsageError(f"--lm-head-quantization {self.lm_head_quantization} requires SM120 or SM121 GPUs")
             root = context.root
             online = None if root is None else getattr(root, "online_mxfp8", None)
-            if online is not None and online.enabled and online.effective_scope in ("all", "draft-head"):
+            if (
+                self.lm_head_quantization == "bf12"
+                and online is not None
+                and online.enabled
+                and online.effective_scope in ("all", "draft-head")
+            ):
                 raise UsageError(
                     "--lm-head-quantization bf12 cannot be combined with --online-mxfp8-scope "
                     f"{online.effective_scope!r}; use --online-mxfp8-scope target-dense/draft or omit --online-mxfp8"
@@ -399,7 +404,7 @@ class Hy4FlashParameters(RecipeParameters):
     expert_prefill: ExpertPrefillParameters = ExpertPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
-        draft_body_choices=("bf12", "mxfp8"),
+        draft_body_choices=("bf12", "mxfp8", "nvfp4"),
         draft_body_methods=("dfly2",),
         default_method="dfly2",
     )
@@ -414,18 +419,61 @@ class Hy4FlashParameters(RecipeParameters):
         help="place BF16 embed_tokens in device-visible mapped host memory to save ~708 MiB of resident VRAM",
         status_label=lambda v: "host embedding" if v else None,
     )
+    minimal_tp2: bool = param(
+        False,
+        flag="--minimal-tp2",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="minimal_tp2",
+        dict_key="minimal_tp2",
+        default_label="full TP2 sharding",
+        help="at TP=2, shard only routed experts and lm_head (replicated attention/shared MLP, 41 latent AllReduces)"
+        " instead of Full-TP2 (sharded attention, Layer-0 MLP, and algebraic 84-AR MoE+shared fusion)",
+        status_label=lambda v: "minimal TP2" if v else None,
+    )
+    shard_draft: bool = param(
+        False,
+        flag="--shard-draft",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="shard_draft",
+        dict_key="shard_draft",
+        default_label="replicated draft body",
+        help="at TP=2, shard DFly2.1 5-layer attention/MLP and lc_out_proj across both ranks",
+        status_label=lambda v: "sharded draft" if v else None,
+    )
+    shard_engram: bool = param(
+        False,
+        flag="--shard-engram",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="shard_engram",
+        dict_key="shard_engram",
+        default_label="replicated Engram",
+        help="at TP=2, shard 16 Engram heads (8 heads/rank, 16.6 GiB/Spark) and column-shard kv_proj",
+        status_label=lambda v: "sharded engram (8h/rank)" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         body_q = self.draft_quantization.draft_body_quantization
-        if body_q == "bf12":
+        if body_q in ("bf12", "nvfp4"):
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
-                raise UsageError("--draft-body-quantization bf12 requires SM120 or SM121 GPUs")
-            if self.online_mxfp8.enabled and self.online_mxfp8.effective_scope != "target-dense":
+                raise UsageError(f"--draft-body-quantization {body_q} requires SM120 or SM121 GPUs")
+            if body_q == "bf12" and self.online_mxfp8.enabled and self.online_mxfp8.effective_scope != "target-dense":
                 raise UsageError(
                     "--draft-body-quantization bf12 cannot be combined with --online-mxfp8-scope "
                     f"{self.online_mxfp8.effective_scope!r} (use --online-mxfp8-scope target-dense or omit --online-mxfp8)"
                 )
+        if context.world_size is not None and context.world_size < 2:
+            if self.minimal_tp2:
+                raise UsageError("--minimal-tp2 requires TP=2")
+            if self.shard_draft:
+                raise UsageError("--shard-draft requires TP=2")
+            if self.shard_engram:
+                raise UsageError("--shard-engram requires TP=2")
+        if self.shard_draft and self.speculation is None:
+            raise UsageError("--shard-draft requires enabled DFly2 speculation")
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -447,8 +495,14 @@ class Hy4FlashParameters(RecipeParameters):
             weights_bytes -= _mxfp8_linear_savings(bf16_draft)
         elif body_q == "bf12" and self.speculation is not None:
             weights_bytes -= _bf12_linear_savings(bf16_draft)
+        elif body_q == "nvfp4" and self.speculation is not None:
+            weights_bytes -= (bf16_draft * 23) // 32
         if self.lm_head_quantization.lm_head_quantization == "bf12":
             weights_bytes -= _bf12_lm_head_weight_savings()
+        elif self.lm_head_quantization.lm_head_quantization == "mxfp8" and not (
+            self.online_mxfp8.enabled and self.online_mxfp8.effective_scope in ("all", "draft-head")
+        ):
+            weights_bytes -= _mxfp8_linear_savings(120832 * 3072 * 2)
         if self.swa_kv_quantization.swa_kv_quantization == "mxfp8":
             weights_bytes -= _mxfp8_swa_kv_b_weight_savings()
         if self.host_embedding:
@@ -473,11 +527,11 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    """Prepare the Hy4-flash TP=1 graph catalog on local GPU 0."""
+    """Prepare the Hy4-flash TP=1 or TP=2 graph catalog on single-host GPUs or multi-host Sparks."""
     from .bootstrap import PreparationConfig, chat_template_asset, prepare_rank
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Hy4-flash recipe requires TP=1 on a single host")
+    if plan.world_size not in (1, 2):
+        raise ValueError("Hy4-flash recipe supports TP=1 or TP=2")
 
     config = PreparationConfig(
         **common_preparation_kwargs(
@@ -486,10 +540,23 @@ def prepare(
             kernel_cache=kernel_cache,
             retain_graphs=retain_graphs,
         ),
-        devices=(0,),
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
         minimum_pages=plan.minimum_pages,
     )
     config = replace(config, chat_template=chat_template_asset(Path(snapshot).resolve()))
+    if plan.world_size > 1:
+        from ignition.preparation.rank_group import prepare_group
+
+        return prepare_group(
+            snapshot,
+            config,
+            prepare_rank,
+            progress=progress,
+            core_storage=core_storage,
+            ranks=ranks,
+            checkpoint=plan.checkpoint,
+        )
     return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
 
 
@@ -546,11 +613,27 @@ RECIPE = Recipe(
                 vision_bytes=_VISION_BYTES,
                 vision_slot_bytes=_VISION_SLOT_BYTES,
             ),
+            # TP=2 shards routed experts, lm_head, and (under Full-TP2) attention/shared/dense MLP;
+            # MLA latent KV cache and continuation state remain replicated per rank.
+            2: RankCosts(
+                _DFLY_STATE_ROW_BYTES,
+                _PAGE_BYTES,
+                _GRAPH_BYTES,
+                vision_bytes=_VISION_BYTES,
+                vision_slot_bytes=_VISION_SLOT_BYTES,
+            ),
         }
     ),
     plain_ranks=MappingProxyType(
         {
             1: RankCosts(
+                _PLAIN_STATE_ROW_BYTES,
+                _PAGE_BYTES,
+                _GRAPH_BYTES,
+                vision_bytes=_VISION_BYTES,
+                vision_slot_bytes=_VISION_SLOT_BYTES,
+            ),
+            2: RankCosts(
                 _PLAIN_STATE_ROW_BYTES,
                 _PAGE_BYTES,
                 _GRAPH_BYTES,

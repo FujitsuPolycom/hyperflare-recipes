@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -47,7 +46,7 @@ from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs
-from ignition.preparation.bootstrap import BasePreparationConfig
+from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
@@ -60,7 +59,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .config import ModelConfig, VOCABULARY
+from .config import ENGRAM_HEADS, HIDDEN_SIZE, ModelConfig, SPARSE_HEADS, SWA_HEADS, VOCABULARY
 from .contract import FEATURES, PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .dfly import PreparedDFlySpeculativeRound
@@ -150,10 +149,29 @@ def _default_parameters() -> Hy4FlashParameters:
     return RECIPE.parameters
 
 
+def hy4_adaptive_speculative_widths(draft_tokens: int) -> tuple[int, ...]:
+    """GB10-Pareto verification width ladder covering chat (W=3..4) and coding (W=6..8).
+
+    For ``draft_tokens == 7`` (DFly2.1), emits ``(1, 2, 3, 4, 5, 6, 8)`` so diverse chat hits
+    the W=3..4 Pareto peak without odd-width padding while high-acceptance coding expands to W=6..8.
+    """
+    if type(draft_tokens) is not int or draft_tokens < 0:
+        raise ValueError("draft tokens must be a non-negative integer")
+    if draft_tokens == 0:
+        return (1,)
+    max_width = draft_tokens + 1
+    widths = {1, max_width}
+    for w in (2, 3, 4, 5, 6, 8):
+        if w < max_width:
+            widths.add(w)
+    return tuple(sorted(widths))
+
+
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: Hy4FlashParameters = field(default_factory=_default_parameters)
     devices: tuple[int, ...] = (0,)
+    hosts: tuple[str, ...] | None = None
     context: int = 1048576
     minimum_pages: int = 8
     kv_pages: int | None = None
@@ -162,6 +180,27 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def dfly(self) -> bool:
         return self.parameters.speculation is not None
+
+    @property
+    def speculative_widths(self) -> tuple[int, ...]:
+        if self.parameters.speculation is None:
+            return (1,)
+        spec = self.parameters.speculation
+        if spec.fixed_width is not None:
+            return super().speculative_widths
+        return hy4_adaptive_speculative_widths(spec.draft_tokens)
+
+    @property
+    def minimal_tp2(self) -> bool:
+        return self.parameters.minimal_tp2
+
+    @property
+    def shard_draft(self) -> bool:
+        return self.parameters.shard_draft
+
+    @property
+    def shard_engram(self) -> bool:
+        return self.parameters.shard_engram
 
     @property
     def native_dense_activations(self) -> bool:
@@ -220,8 +259,8 @@ class PreparationConfig(BasePreparationConfig):
             or self.speculative_fixed_width == 1
         ):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
-        if self.lm_head_quantization not in (None, "bf12"):
-            raise ValueError("Hy4-flash lm_head quantization must be omitted or 'bf12'")
+        if self.lm_head_quantization not in (None, "bf12", "mxfp8"):
+            raise ValueError("Hy4-flash lm_head quantization must be omitted, 'bf12', or 'mxfp8'")
         if self.swa_kv_quantization not in (None, "mxfp8"):
             raise ValueError("Hy4-flash SWA kv_b quantization must be omitted or 'mxfp8'")
         if self.engram_quantization not in (None, "nvfp4", "fp8"):
@@ -230,8 +269,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Hy4-flash expert prefill terms must be 1 or 2")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("Hy4-flash draft head quantization must be omitted, 'nvfp4', or 'mxfp8'")
-        if self.draft_body_quantization not in (None, "bf12", "mxfp8"):
-            raise ValueError("Hy4-flash draft body quantization must be omitted, 'bf12', or 'mxfp8'")
+        if self.draft_body_quantization not in (None, "bf12", "mxfp8", "nvfp4"):
+            raise ValueError("Hy4-flash draft body quantization must be omitted, 'bf12', 'mxfp8', or 'nvfp4'")
         if self.draft_head_quantization is not None and (
             not self.dfly or max(self.speculative_widths, default=1) <= 1
         ):
@@ -250,8 +289,17 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--lm-head-quantization bf12 conflicts with --online-mxfp8-scope " + self.online_mxfp8_scope)
         if self.draft_body_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope != "target-dense":
             raise ValueError("--draft-body-quantization bf12 conflicts with --online-mxfp8")
-        if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
-            raise ValueError("Hy4-flash preparation requires a single CUDA device (TP=1)")
+        if len(self.devices) not in (1, 2) or any(type(d) is not int or d < 0 for d in self.devices):
+            raise ValueError("Hy4-flash preparation requires one or two CUDA devices (TP=1 or TP=2)")
+        if self.hosts is None:
+            if len(set(self.devices)) != len(self.devices):
+                raise ValueError("Single-host Hy4-flash TP=2 requires two distinct CUDA devices")
+        else:
+            if len(self.hosts) != len(self.devices):
+                raise ValueError("Hy4-flash multi-host hosts tuple must match the number of devices")
+            validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
+        if len(self.devices) < 2 and (self.minimal_tp2 or self.shard_draft or self.shard_engram):
+            raise ValueError("--minimal-tp2, --shard-draft, and --shard-engram require TP=2")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("Hy4-flash expert scale compression must be None or 'csf'")
         if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
@@ -310,13 +358,14 @@ def prepare_rank(
     core_storage=None,
 ) -> PreparedModel:
     """Load, tune, and capture Hy4-flash text, DFly2, and vision graphs on one GPU."""
-    from .recipe import RECIPE
-
-    if rank != 0 or group is not None:
-        raise ValueError("Hy4-flash recipe requires TP=1 on rank 0")
+    world_size = len(config.devices)
+    if not 0 <= rank < world_size:
+        raise ValueError(f"Hy4-flash rank {rank} is outside the configured {world_size} devices")
+    if (world_size > 1) != (group is not None):
+        raise ValueError("Hy4-flash tensor parallel preparation requires an established control group")
     snapshot = Path(snapshot).resolve()
-    shard = TensorParallelShard(0, 1)
-    device = torch.device("cuda", config.devices[0])
+    shard = TensorParallelShard(rank, world_size)
+    device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
 
     with phase(progress, "Inspect checkpoint"):
@@ -357,6 +406,7 @@ def prepare_rank(
                 manifest,
                 device,
                 shard=shard,
+                group=group,
                 progress=progress,
                 dfly=config.dfly,
                 vision=not config.language_model_only,
@@ -370,6 +420,9 @@ def prepare_rank(
                 online_mxfp8_scope=config.online_mxfp8_scope,
                 host_embedding=config.host_embedding,
                 host_allocator=core_storage.host_allocate if core_storage is not None else None,
+                minimal_tp2=config.minimal_tp2,
+                shard_draft=config.shard_draft,
+                shard_engram=config.shard_engram,
             )
             from ignition.preparation.host_memory import release_page_cache
 
@@ -400,6 +453,11 @@ def prepare_rank(
             else _pinned_host_allocator(device)
         )
         grammar_readiness = grammar_delivery_enabled(shard=shard)
+        engram_head_range = (
+            shard.partition(ENGRAM_HEADS, alignment=1)
+            if (world_size > 1 and config.shard_engram)
+            else (0, ENGRAM_HEADS)
+        )
         tables = Tables.prepare(
             manifest,
             weights.config,
@@ -414,11 +472,69 @@ def prepare_rank(
             staging_dir=config.kernel_cache,
             preloaded_sources=preloaded_engram,
             token_map_info=token_map_info,
+            head_range=engram_head_range,
         )
     except BaseException:
         if preloaded_engram is not None and preloaded_engram[2] is not None:
             preloaded_engram[2].close()
         raise
+    coordinator = collective = vocabulary_runtime = draft_vocabulary_runtime = result_runtime = None
+    if world_size > 1:
+        from ignition.preparation.collectives import CollectivePreparation
+        from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
+        from hyperflare_recipes.components.collectives import (
+            create_all_gather_runtime,
+            create_all_reduce_runtime,
+            create_roce_runtime,
+        )
+
+        coordinator = CollectivePreparation(group)
+        ipc = None if core_storage is None else core_storage.peer_storage
+        uses_full_hidden_ar = (not config.minimal_tp2) or config.shard_draft or config.shard_engram
+        reduce_hidden = (
+            HIDDEN_SIZE
+            if uses_full_hidden_ar
+            else int(weights.config.text["routed_expert_hidden_size"])
+        )
+        fp32_logits = isinstance(weights.head, torch.Tensor) or is_bf12_csr_weight(weights.head)
+        if coordinator.spans_hosts:
+            # Multi-host Pure Mesh RoCE ABI 16: one unified transport per rank (no --roce-ring so
+            # Grace FEAT_WFxT doorbell parking stays active on 2-Spark direct CX7 links).
+            v_first, v_last = shard.padded_partition(VOCABULARY, alignment=64)
+            local_vocab = v_last - v_first
+            gather_bytes = max(config.decode_tokens * local_vocab * (4 if fp32_logits else 2), 1 << 20)
+            collective = vocabulary_runtime = draft_vocabulary_runtime = result_runtime = create_roce_runtime(
+                group,
+                device,
+                max_tokens=config.decode_tokens,
+                pipe_tokens=max_tokens,
+                hidden_size=reduce_hidden,
+                gather_bytes=gather_bytes,
+                ring=config.roce_ring,
+                ring_open=config.roce_chain,
+                core_storage=core_storage,
+            )
+        else:
+            collective = create_all_reduce_runtime(
+                group,
+                device,
+                max_tokens=max_tokens,
+                hidden_size=reduce_hidden,
+                ipc=ipc,
+            )
+            # FP32 logits travel as two BF16 lanes through the column gather.
+            logits_columns = VOCABULARY * 2 if fp32_logits else VOCABULARY
+            draft_logits_columns = VOCABULARY
+            vocabulary_runtime = create_all_gather_runtime(
+                group, device, max_rows=config.decode_tokens, columns=logits_columns, ipc=ipc
+            )
+            draft_vocabulary_runtime = (
+                None
+                if draft_logits_columns == logits_columns
+                else create_all_gather_runtime(
+                    group, device, max_rows=config.decode_tokens, columns=draft_logits_columns, ipc=ipc
+                )
+            )
     try:
         return _prepare_rank_after_tables(
             snapshot=snapshot,
@@ -429,6 +545,12 @@ def prepare_rank(
             config=config,
             shard=shard,
             device=device,
+            group=group,
+            coordinator=coordinator,
+            collective=collective,
+            vocabulary_runtime=vocabulary_runtime,
+            draft_vocabulary_runtime=draft_vocabulary_runtime,
+            result_runtime=result_runtime,
             weights=weights,
             tables=tables,
             sequence=sequence,
@@ -452,6 +574,12 @@ def _prepare_rank_after_tables(
     config: PreparationConfig,
     shard: TensorParallelShard,
     device: torch.device,
+    group,
+    coordinator,
+    collective,
+    vocabulary_runtime,
+    draft_vocabulary_runtime,
+    result_runtime,
     weights: ModelWeights,
     tables: Tables,
     sequence: torch.Tensor,
@@ -478,6 +606,10 @@ def _prepare_rank_after_tables(
             else (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         )
         total_memory = torch.cuda.mem_get_info(device)[1]
+        if group is not None:
+            from ignition.preparation.rank_group import minimum_across_ranks
+
+            total_memory = minimum_across_ranks(total_memory, group)
         max_cache_pages = max(prep_pages, total_memory // bytes_per_page)
         pool = ContinuationPool.allocate(
             weights.config,
@@ -516,7 +648,7 @@ def _prepare_rank_after_tables(
         identity_payload = {
             "config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards],
-            "world_size": 1,
+            "world_size": shard.world_size,
             "contract": "hy4_flash.graph-inputs.v1",
             "vision": weights.vision is not None,
             "draft_head_quantization": config.draft_head_quantization,
@@ -526,6 +658,12 @@ def _prepare_rank_after_tables(
             "experts_a4_prefill_terms": config.expert_prefill_terms,
             "swa_unabsorbed_prefill": True,
         }
+        if shard.world_size > 1:
+            identity_payload["tp_mode"] = "minimal" if config.minimal_tp2 else "full"
+            if config.shard_draft:
+                identity_payload["shard_draft"] = True
+            if config.shard_engram:
+                identity_payload["shard_engram"] = True
         if config.lm_head_quantization is not None:
             identity_payload["lm_head_quantization"] = config.lm_head_quantization
         if config.swa_kv_quantization is not None:
@@ -554,9 +692,9 @@ def _prepare_rank_after_tables(
             lock_gpu_clocks=config.lock_gpu_clocks,
             device=device,
             checkpoint=identity,
-            workload_schema="hy4-flash-tp1-v1",
+            workload_schema=f"hy4-flash-tp{shard.world_size}-v1",
             numerical_policy="default",
-            coordinator=None,
+            coordinator=coordinator,
             headroom_bytes=config.headroom_bytes,
             benchmark_storage=core_storage,
         )
@@ -566,6 +704,30 @@ def _prepare_rank_after_tables(
         session.register_scratch(arena)
         examples: dict = {}
 
+        full_tp2 = shard.world_size > 1 and not config.minimal_tp2
+        local_sparse_heads = SPARSE_HEADS // shard.world_size if full_tp2 else SPARSE_HEADS
+        local_swa_heads = SWA_HEADS // shard.world_size if full_tp2 else SWA_HEADS
+        dense_inter = int(weights.config.text["intermediate_size"])
+        moe_inter = int(weights.config.text["moe_intermediate_size"])
+        local_dense_width = (
+            shard.partition(dense_inter, alignment=32)[1] - shard.partition(dense_inter, alignment=32)[0]
+            if full_tp2
+            else dense_inter
+        )
+        local_shared_dim = (
+            shard.partition(moe_inter, alignment=32)[1] - shard.partition(moe_inter, alignment=32)[0]
+            if full_tp2
+            else moe_inter
+        )
+        scratch_kwargs = {
+            "shard": shard,
+            "logits_dtype": target_logits_dtype,
+            "sparse_heads": local_sparse_heads,
+            "swa_heads": local_swa_heads,
+            "dense_width": local_dense_width,
+            "shared_dim": local_shared_dim,
+            "engram_heads": tables.local_heads,
+        }
         max_verify_w = max((w for _, w in config.speculative_shapes), default=1) if dfly_active else 1
         prefill_storage = Scratch.allocate(
             config.prefill_chunk_size,
@@ -573,8 +735,7 @@ def _prepare_rank_after_tables(
             1,
             config.prefill_chunk_size,
             device,
-            shard=shard,
-            logits_dtype=target_logits_dtype,
+            **scratch_kwargs,
         )
         decode_storage = Scratch.allocate(
             config.decode_tokens,
@@ -582,9 +743,8 @@ def _prepare_rank_after_tables(
             config.decode_tokens,
             max_verify_w,
             device,
-            shard=shard,
             ring_layers=len(weights.config.swa_layers),
-            logits_dtype=target_logits_dtype,
+            **scratch_kwargs,
         )
 
         vision_state = vision_inputs = vision_prefill = vision_storage = feature_pool = None
@@ -645,9 +805,12 @@ def _prepare_rank_after_tables(
                 session=session,
                 workspace=arena,
                 examples=examples,
-                runtime=None,
-                vocabulary_runtime=None,
-                coordinator=None,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_runtime,
+                draft_vocabulary_runtime=draft_vocabulary_runtime,
+                result_runtime=result_runtime,
+                coordinator=coordinator,
+                shard_draft=config.shard_draft,
                 page_tokens=PAGE_TOKENS,
                 max_cache_pages=max_cache_pages,
                 rng=SpeculativeRngState.allocate(device, capacity=slots),
@@ -660,10 +823,10 @@ def _prepare_rank_after_tables(
         device,
         buffers,
         frame=frame,
-        group=None,
+        group=group,
         ipc=None if core_storage is None else core_storage.peer_storage,
-        runtime=None,
-        coordinator=None,
+        runtime=collective,
+        coordinator=coordinator,
     )
     del manifest
 
@@ -722,6 +885,9 @@ def _prepare_rank_after_tables(
                             max_cache_pages=max_cache_pages,
                             examples=examples,
                             sample=sample,
+                            runtime=collective,
+                            vocabulary_runtime=vocabulary_runtime,
+                            coordinator=coordinator,
                         )
                         batch = prepare_batch(
                             inputs,
@@ -741,8 +907,8 @@ def _prepare_rank_after_tables(
                             completion,
                             frame,
                             sequence,
-                            runtime=None,
-                            coordinator=None,
+                            runtime=collective,
+                            coordinator=coordinator,
                             session=session,
                             name=f"{name}.generation",
                             workspace=arena,
@@ -794,9 +960,9 @@ def _prepare_rank_after_tables(
                     frame,
                     sequence,
                     rows=capacity,
-                    runtime=None,
-                    vocabulary_runtime=None,
-                    coordinator=None,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_runtime,
+                    coordinator=coordinator,
                     session=session,
                     name=name,
                     logits_dtype=target_logits_dtype,
@@ -814,8 +980,8 @@ def _prepare_rank_after_tables(
                         completion,
                         frame,
                         sequence,
-                        runtime=None,
-                        coordinator=None,
+                        runtime=collective,
+                        coordinator=coordinator,
                         session=session,
                         name=name,
                         capacity=capacity,
@@ -858,7 +1024,7 @@ def _prepare_rank_after_tables(
         if config.compile_decoder and has_shared_expert_schedule_targets(session):
             with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
                 tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
-                    session, coordinator=None, cache_root=config.kernel_cache,
+                    session, coordinator=coordinator, cache_root=config.kernel_cache,
                 )
             torch.cuda.empty_cache()
         stream = torch.cuda.Stream(device=device)
@@ -871,8 +1037,8 @@ def _prepare_rank_after_tables(
             device=device,
             stream=stream,
             pool=graph_pool,
-            collective=None,
-            coordinator=None,
+            collective=collective,
+            coordinator=coordinator,
             compile_decoder=config.compile_decoder,
             progress=progress,
             cache_root=config.kernel_cache,
@@ -936,9 +1102,9 @@ def _prepare_rank_after_tables(
         )
 
     memory = {
-        "rank": 0,
-        "world_size": 1,
-        "device": config.devices[0],
+        "rank": shard.rank,
+        "world_size": shard.world_size,
+        "device": config.devices[shard.rank],
         "weights_bytes": weights.allocated_bytes,
         "expert_scale_compression": config.expert_scale_compression,
         "mapped_host_bytes": weights.embedding.nbytes if weights.host_embedding else 0,
@@ -974,11 +1140,27 @@ def _prepare_rank_after_tables(
         forwards=forwards,
     )
 
+    close_seen: set[int] = set()
+    close_resources_list = []
+    for c in (
+        scoring,
+        grammar_delivery,
+        tables,
+        weights.host_embedding_owner if hasattr(weights.host_embedding_owner, "close") else None,
+        vocabulary_runtime,
+        draft_vocabulary_runtime,
+        result_runtime,
+        collective,
+    ):
+        if c is not None and id(c) not in close_seen:
+            close_seen.add(id(c))
+            close_resources_list.append(c)
+
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights, components=("embedding", "norm", "hc_head", "head", "draft", "vision")
         ),
-        device=config.devices[0],
+        device=config.devices[shard.rank],
         graphs=graphs,
         buffers=buffers,
         signatures=signatures,
@@ -994,7 +1176,7 @@ def _prepare_rank_after_tables(
         export_events=tables.events(),
         grammar_delivery=grammar_delivery,
         embedding_catalog=tables.resident_catalog(),
-        core_data=tables,
+        core_data=tables if shard.rank == 0 else None,
         resources=(
             scoring,
             weights,
@@ -1015,17 +1197,13 @@ def _prepare_rank_after_tables(
             vision_inputs,
             vision_prefill,
             feature_pool,
+            collective,
+            vocabulary_runtime,
+            draft_vocabulary_runtime,
+            result_runtime,
+            coordinator,
         ),
-        close_resources=tuple(
-            c
-            for c in (
-                scoring,
-                grammar_delivery,
-                tables,
-                weights.host_embedding_owner if hasattr(weights.host_embedding_owner, "close") else None,
-            )
-            if c is not None
-        ),
+        close_resources=tuple(close_resources_list),
     )
 
 

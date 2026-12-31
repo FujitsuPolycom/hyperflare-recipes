@@ -126,8 +126,10 @@ class DFlyScratch:
     expanded: torch.Tensor
     gate: torch.Tensor
     o_proj_out: torch.Tensor
+    o_proj_reduced: torch.Tensor
     attn_out: torch.Tensor
     mlp: MLPScratch
+    mlp_reduced: torch.Tensor
     visible: torch.Tensor
     selected_slots: torch.Tensor
     selected_lengths: torch.Tensor
@@ -137,6 +139,7 @@ class DFlyScratch:
     hc_out: torch.Tensor | None
     lc_gu_hidden: torch.Tensor | None
     lc_low: torch.Tensor | None
+    lc_local_delta: torch.Tensor | None
     lc_delta: torch.Tensor | None
     step_hidden: torch.Tensor
     head_hidden: torch.Tensor
@@ -156,10 +159,12 @@ class DFlyScratch:
         shard,
         num_steps: int | None = None,
         logit_correction_rank: int | None = None,
+        num_heads: int = SPARSE_HEADS,
     ) -> DFlyScratch:
         tokens = batch * query_width
         head_rows = batch * num_steps if (logit_correction_rank is not None and num_steps is not None) else batch
-        _, local_vocab = shard.padded_partition(VOCABULARY, alignment=64)
+        first, last = shard.padded_partition(VOCABULARY, alignment=64)
+        local_vocab = last - first
 
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, dtype=dtype, device=device)
@@ -172,18 +177,20 @@ class DFlyScratch:
             hidden=zeros(tokens, HIDDEN_SIZE),
             normalized=zeros(tokens, HIDDEN_SIZE),
             projected=zeros(tokens, Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM),
-            projected_fused=zeros(tokens, Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM + SPARSE_HEADS * V_HEAD_DIM),
+            projected_fused=zeros(tokens, Q_LORA_RANK + KV_LORA_RANK + QK_ROPE_HEAD_DIM + num_heads * V_HEAD_DIM),
             q_resid=zeros(tokens, Q_LORA_RANK),
             kv_nope=zeros(tokens, KV_LORA_RANK),
-            q_raw=zeros(tokens, SPARSE_HEADS, QK_HEAD_DIM),
-            q_abs=zeros(tokens, SPARSE_HEADS, SWA_RECORD_WIDTH),
-            attended_hist=zeros(tokens, SPARSE_HEADS, KV_LORA_RANK),
-            lse_hist=zeros(tokens, SPARSE_HEADS, dtype=torch.float32),
-            expanded=zeros(tokens, SPARSE_HEADS, V_HEAD_DIM),
-            gate=zeros(tokens, SPARSE_HEADS * V_HEAD_DIM),
+            q_raw=zeros(tokens, num_heads, QK_HEAD_DIM),
+            q_abs=zeros(tokens, num_heads, SWA_RECORD_WIDTH),
+            attended_hist=zeros(tokens, num_heads, KV_LORA_RANK),
+            lse_hist=zeros(tokens, num_heads, dtype=torch.float32),
+            expanded=zeros(tokens, num_heads, V_HEAD_DIM),
+            gate=zeros(tokens, num_heads * V_HEAD_DIM),
             o_proj_out=zeros(tokens, HIDDEN_SIZE),
+            o_proj_reduced=zeros(tokens, HIDDEN_SIZE),
             attn_out=zeros(tokens, HIDDEN_SIZE),
             mlp=MLPScratch.allocate(tokens, HIDDEN_SIZE, intermediate_size, device),
+            mlp_reduced=zeros(tokens, HIDDEN_SIZE),
             visible=zeros(tokens, dtype=torch.int32),
             selected_slots=torch.full((tokens, topk), -1, dtype=torch.int32, device=device),
             selected_lengths=zeros(tokens, dtype=torch.int32),
@@ -193,6 +200,7 @@ class DFlyScratch:
             hc_out=zeros(batch, HIDDEN_SIZE) if logit_correction_rank is None else None,
             lc_gu_hidden=zeros(head_rows, 2 * corr_w) if logit_correction_rank is not None else None,
             lc_low=zeros(batch, logit_correction_rank) if logit_correction_rank is not None else None,
+            lc_local_delta=zeros(batch, local_vocab) if logit_correction_rank is not None else None,
             lc_delta=zeros(batch, VOCABULARY) if logit_correction_rank is not None else None,
             step_hidden=zeros(batch, HIDDEN_SIZE),
             head_hidden=zeros(head_rows, HIDDEN_SIZE),
@@ -221,6 +229,9 @@ class PreparedDFlyLayer:
         name: str,
         workspace,
         max_cache_pages: int | None = None,
+        runtime=None,
+        coordinator=None,
+        sharded: bool = False,
     ):
         self.draft_index = draft_index
         self.target_kv_layer = target_kv_layer
@@ -229,7 +240,9 @@ class PreparedDFlyLayer:
         self.batch = batch
         self.width = width
         self.cache = pool.latent_cache(target_kv_layer)
-        self.sink = weights.attention["sink"]  # [32] FP32
+        self.sink = weights.attention["sink"]  # [num_heads] FP32
+        self.num_heads = int(self.sink.shape[0])
+        self.sharded = bool(sharded or weights.attention.get("sharded_heads", self.num_heads < SPARSE_HEADS))
         tokens = batch * width
         device = scratch.hidden.device
 
@@ -280,7 +293,7 @@ class PreparedDFlyLayer:
             activation_mode=dense_mode,
         ).functional(session=session)
 
-        absorb_w, expand_w, batched_cls = split_kv_b_weights(a["kv_b"], SPARSE_HEADS)
+        absorb_w, expand_w, batched_cls = split_kv_b_weights(a["kv_b"], self.num_heads)
         self.query_absorption = batched_cls(
             scratch.q_raw[:, :, :QK_NOPE_HEAD_DIM].transpose(0, 1),
             absorb_w,
@@ -320,9 +333,21 @@ class PreparedDFlyLayer:
             workspace=workspace,
             activation_mode=dense_mode,
         ).functional(session=session)
+        self.attn_reduction = (
+            PreparedAllReduce(
+                scratch.o_proj_out,
+                scratch.o_proj_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.o_reduce",
+            ).functional(session=session)
+            if (self.sharded and runtime is not None)
+            else None
+        )
         self.post_proj_norm = (
             PreparedRMSNorm(
-                scratch.o_proj_out,
+                scratch.o_proj_reduced if self.attn_reduction is not None else scratch.o_proj_out,
                 a["post_proj_norm"],
                 scratch.attn_out,
                 eps=eps,
@@ -336,7 +361,7 @@ class PreparedDFlyLayer:
         max_kv_rows = max(self.cache.shape[0], 4 * (max_cache_pages or 0)) * 64
         caps = sparse_mla.Caps(
             device=device,
-            num_q_heads=SPARSE_HEADS,
+            num_q_heads=self.num_heads,
             max_q_rows=tokens,
             max_width=topk,
             softmax_scale=MLA_SCALE,
@@ -443,6 +468,18 @@ class PreparedDFlyLayer:
                 round_silu=False,
                 activation_mode=dense_mode,
             ).functional(session=session)
+        self.mlp_reduction = (
+            PreparedAllReduce(
+                scratch.mlp.output,
+                scratch.mlp_reduced,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.mlp_reduce",
+            ).functional(session=session)
+            if (self.sharded and runtime is not None)
+            else None
+        )
 
     def bf12_targets(self) -> tuple[object, ...]:
         return tuple(
@@ -475,14 +512,14 @@ class PreparedDFlyLayer:
         q_resid = self.q_norm(projected[:, :Q_LORA_RANK])
         kv_nope = self.kv_norm(projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK])
         k_rope = projected[:, Q_LORA_RANK + KV_LORA_RANK : base_end]
-        gate = projected[:, base_end : base_end + SPARSE_HEADS * V_HEAD_DIM] if self.fused_gate else None
+        gate = projected[:, base_end : base_end + self.num_heads * V_HEAD_DIM] if self.fused_gate else None
 
-        q_raw = self.q_b(q_resid).view(tokens, SPARSE_HEADS, QK_HEAD_DIM)
+        q_raw = self.q_b(q_resid).view(tokens, self.num_heads, QK_HEAD_DIM)
         q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
         q_rope = self.rotary.apply(q_rope, cos, sin)
         k_rope = self.rotary.apply(k_rope, cos, sin)
 
-        q_absorbed = torch.empty((tokens, SPARSE_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=hidden.device)
+        q_absorbed = torch.empty((tokens, self.num_heads, SWA_RECORD_WIDTH), dtype=dtype, device=hidden.device)
         q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope)
         self.query_absorption(
             q_nope.transpose(0, 1),
@@ -495,36 +532,41 @@ class PreparedDFlyLayer:
         )
 
         # 2. Exact FP32 causal self-attention over this layer's own [B, W] draft block.
-        q_blk = q_absorbed.view(b, w, SPARSE_HEADS, SWA_RECORD_WIDTH).transpose(1, 2).float()  # [B, 32, W, 576]
-        k_blk = torch.cat((kv_nope, k_rope), dim=-1).view(b, 1, w, SWA_RECORD_WIDTH).float()  # [B, 1, W, 576]
-        v_blk = kv_nope.view(b, 1, w, KV_LORA_RANK).float()  # [B, 1, W, 512]
-        scores_blk = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * MLA_SCALE  # [B, 32, W, W]
+        q_blk = q_absorbed.view(b, w, self.num_heads, SWA_RECORD_WIDTH).transpose(1, 2).float()
+        k_blk = torch.cat((kv_nope, k_rope), dim=-1).view(b, 1, w, SWA_RECORD_WIDTH).float()
+        v_blk = kv_nope.view(b, 1, w, KV_LORA_RANK).float()
+        scores_blk = torch.matmul(q_blk, k_blk.transpose(-2, -1)) * MLA_SCALE
         scores_blk = scores_blk.masked_fill(~causal_mask[None, None, :, :], float("-inf"))
-        lse_blk = torch.logsumexp(scores_blk, dim=-1)  # [B, 32, W]
+        lse_blk = torch.logsumexp(scores_blk, dim=-1)
         probs_blk = torch.exp(scores_blk - lse_blk.unsqueeze(-1))
-        out_blk = torch.matmul(probs_blk, v_blk).transpose(1, 2).reshape(tokens, SPARSE_HEADS, KV_LORA_RANK)
-        lse_blk = lse_blk.transpose(1, 2).reshape(tokens, SPARSE_HEADS)
+        out_blk = torch.matmul(probs_blk, v_blk).transpose(1, 2).reshape(tokens, self.num_heads, KV_LORA_RANK)
+        lse_blk = lse_blk.transpose(1, 2).reshape(tokens, self.num_heads)
 
         # 3. Exact 3-way LogSumExp combine of target history, causal draft block, and learnable sink.
         attended = combine_three_way_lse(out_hist, lse_hist, out_blk, lse_blk, self.sink, selected_lengths)
 
-        expanded_buf = torch.empty((tokens, SPARSE_HEADS, V_HEAD_DIM), dtype=dtype, device=hidden.device)
+        expanded_buf = torch.empty((tokens, self.num_heads, V_HEAD_DIM), dtype=dtype, device=hidden.device)
         self.value_expansion(attended.transpose(0, 1), output=expanded_buf.transpose(0, 1))
         expanded = expanded_buf.view(tokens, -1)
         if gate is None:
             gate = self.gate_proj(normed)
         gated = (expanded * torch.sigmoid(gate)).contiguous()
         attn_proj = self.o_proj(gated)
+        if self.attn_reduction is not None:
+            attn_proj = self.attn_reduction(attn_proj)
         hidden = hidden + (attn_proj if self.post_proj_norm is None else self.post_proj_norm(attn_proj))
 
         normed_mlp = self.post_attn_norm(hidden)
         if self.mlp is not None:
-            hidden = hidden + self.mlp(normed_mlp)
+            mlp_out = self.mlp(normed_mlp)
         else:
             gu = self.mlp_gate_up(normed_mlp)
             inter = torch.empty(self._mlp_inter_shape, dtype=normed_mlp.dtype, device=normed_mlp.device)
             torch.ops.b12x.hyperconnection_swiglu(gu, inter, float("inf"), False, self.mlp_act_plan.handle)
-            hidden = hidden + self.mlp_down(inter)
+            mlp_out = self.mlp_down(inter)
+        if self.mlp_reduction is not None:
+            mlp_out = self.mlp_reduction(mlp_out)
+        hidden = hidden + mlp_out
         return hidden
 
 
@@ -541,9 +583,11 @@ class PreparedDFlyDraft:
         session,
         name: str,
         workspace,
+        runtime=None,
         vocabulary_runtime=None,
         coordinator=None,
         max_cache_pages: int | None = None,
+        sharded: bool = False,
     ):
         assert weights.draft is not None and weights.config.draft is not None
         draft_cfg = weights.config.draft
@@ -578,16 +622,23 @@ class PreparedDFlyDraft:
             if self.enable_logit_correction
             else draft_cfg.hidden_correction_intermediate_size
         ) or HIDDEN_SIZE
+        first_layer_heads = int(draft_w.layers[0].attention["sink"].shape[0])
+        dfly_sharded = bool(sharded or draft_w.layers[0].attention.get("sharded_heads", first_layer_heads < SPARSE_HEADS))
+        first_mlp_down = draft_w.layers[0].mlp.down
+        local_dfly_inter = (
+            int(first_mlp_down.shape[1]) if isinstance(first_mlp_down, torch.Tensor) else int(first_mlp_down.in_features)
+        )
         self.scratch = DFlyScratch.allocate(
             batch,
             self.query_width,
-            draft_cfg.intermediate_size,
+            local_dfly_inter,
             corr_inter,
             self.topk,
             device,
             shard=weights.shard,
             num_steps=self.num_steps,
             logit_correction_rank=draft_cfg.logit_correction_rank if self.enable_logit_correction else None,
+            num_heads=first_layer_heads,
         )
         self.rotary = InterleavedMRoPE(weights.config, device)
         self.causal_mask = torch.tril(torch.ones((self.query_width, self.query_width), dtype=torch.bool, device=device))
@@ -662,6 +713,9 @@ class PreparedDFlyDraft:
                 name=f"{name}.l{d}",
                 workspace=workspace,
                 max_cache_pages=max_cache_pages,
+                runtime=runtime,
+                coordinator=coordinator,
+                sharded=dfly_sharded,
             )
             for d in range(draft_cfg.layers)
         )
@@ -813,15 +867,34 @@ class PreparedDFlyDraft:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
-            self.lc_out_proj = _prepare_dfly_projection(
-                self.scratch.lc_low,
-                draft_w.lc_out_proj,
-                self.scratch.lc_delta,
-                session=session,
-                name=f"{name}.lc_out_proj",
-                workspace=workspace,
-                activation_mode=dense_mode,
-            ).functional(session=session)
+            lc_out_rows = (
+                int(draft_w.lc_out_proj.shape[0])
+                if isinstance(draft_w.lc_out_proj, torch.Tensor)
+                else int(draft_w.lc_out_proj.out_features)
+            )
+            if lc_out_rows < VOCABULARY and vocabulary_runtime is not None:
+                self.lc_out_proj = PreparedVocabularyProjection(
+                    self.scratch.lc_low,
+                    draft_w.lc_out_proj,
+                    self.scratch.lc_local_delta,
+                    self.scratch.lc_delta,
+                    runtime=vocabulary_runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"{name}.lc_out_proj",
+                    activation_mode="a16",
+                    workspace=workspace,
+                ).functional(session=session)
+            else:
+                self.lc_out_proj = _prepare_dfly_projection(
+                    self.scratch.lc_low,
+                    draft_w.lc_out_proj,
+                    self.scratch.lc_delta,
+                    session=session,
+                    name=f"{name}.lc_out_proj",
+                    workspace=workspace,
+                    activation_mode=dense_mode,
+                ).functional(session=session)
             self.lc_slot_scale = draft_w.lc_slot_scale
 
         draft_head = weights.head if draft_w.draft_head is None else draft_w.draft_head
@@ -1071,9 +1144,11 @@ class PreparedDFlySpeculativeRound:
                 session=o.session,
                 name=f"{name}.dfly",
                 workspace=o.workspace,
-                vocabulary_runtime=o.vocabulary_runtime,
+                runtime=o.runtime,
+                vocabulary_runtime=getattr(o, "draft_vocabulary_runtime", None) or o.vocabulary_runtime,
                 coordinator=o.coordinator,
                 max_cache_pages=o.max_cache_pages,
+                sharded=bool(getattr(o, "shard_draft", False)),
             )
         )
 
@@ -1142,6 +1217,21 @@ class PreparedDFlySpeculativeRound:
             workspace=None,
         )
         verify.prepare()
+
+        from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
+
+        prepare_sampling_broadcasts(
+            proposals,
+            verify,
+            collectives={
+                "runtime": o.runtime,
+                "vocabulary_runtime": o.vocabulary_runtime,
+                "coordinator": o.coordinator,
+            },
+            session=o.session,
+            name=self.name,
+            result_runtime=getattr(o, "result_runtime", None),
+        )
 
         commit = PreparedSpeculativeCommit(
             o.requests,
