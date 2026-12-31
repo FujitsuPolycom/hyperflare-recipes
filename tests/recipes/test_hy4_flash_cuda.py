@@ -2143,7 +2143,9 @@ def test_dense_mxfp8_defaults_to_a16_at_prefill_width_cuda(tmp_path):
                 (mlp.mlp.up_projection, x, expected_small),
                 (mlp.mlp.down_projection, moe_scratch.dense_mlp.intermediate, expected_small),
             ):
-                if getattr(proj, "is_fused_swiglu_down", False):
+                if getattr(proj, "is_fused_swiglu_down", False) or getattr(
+                    proj, "is_fused_sigmoid_mul_proj", False
+                ):
                     assert expected_mode == "quantized"
                     require_prepared(proj.plan, proj.plan.component_id, device)
                     continue
@@ -3145,3 +3147,99 @@ def test_swa_direct_verify_splitk_and_edge_cases_cuda():
         assert _relative_error(buf, ref) < 0.005, f"graph B={rows} W={max_w} rel={_relative_error(buf, ref)}"
         assert torch.all(buf[live_tot:] == 0)
 
+
+
+def test_hy4_flash_rotary_tail_inplace_and_pack_swa_k_bit_exact():
+    from hyperflare_recipes.components.swa_mla_prefill import (
+        pack_swa_unabsorbed_k,
+        warmup_pack_swa_unabsorbed_k,
+    )
+    from hyperflare_recipes.recipes.hy4_flash.rotary import (
+        InterleavedMRoPE,
+        rotary_tail_inplace,
+        warmup_rotary_tail_inplace,
+    )
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(77)
+
+    # In-place tail-64 rotary parity (both eager and compiled CUDA graph).
+    q_orig = torch.randn((512, 64, 256), generator=gen, device=device, dtype=torch.bfloat16)
+    cos = torch.randn((512, 64), generator=gen, device=device, dtype=torch.bfloat16)
+    sin = torch.randn((512, 64), generator=gen, device=device, dtype=torch.bfloat16)
+    q_nope, q_rope = q_orig.split((192, 64), dim=-1)
+    ref_q = torch.cat((q_nope, InterleavedMRoPE.apply(q_rope, cos, sin)), dim=-1).contiguous()
+
+    q_ip = q_orig.clone()
+    warmup_rotary_tail_inplace(q_ip, cos, sin, offset=192)
+    rotary_tail_inplace(q_ip, cos, sin, 192)
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(q_ip, ref_q, rtol=0, atol=0)
+
+    # Vectorized 2D SWA K-pack bit-exact parity.
+    kv_tot, heads = 640, 64
+    k_nope = torch.randn((kv_tot, heads * 192), generator=gen, device=device, dtype=torch.bfloat16)
+    k_rope = torch.randn((kv_tot, 64), generator=gen, device=device, dtype=torch.bfloat16)
+    k_out = torch.empty((kv_tot, heads, 256), device=device, dtype=torch.bfloat16)
+    warmup_pack_swa_unabsorbed_k(k_nope, k_rope, k_out)
+    pack_swa_unabsorbed_k(k_nope, k_rope, k_out)
+    torch.cuda.synchronize(device)
+    k_ref = torch.cat((k_nope.view(kv_tot, heads, 192), k_rope[:, None, :].expand(-1, heads, -1)), dim=-1)
+    torch.testing.assert_close(k_out, k_ref, rtol=0, atol=0)
+
+
+def test_hy4_flash_fused_sigmoid_mul_proj_parity_and_cudagraph():
+    from b12x.preparation import PreparationSession
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components.dense_epilogues import (
+        PreparedFusedSigmoidMulProj,
+        supports_fused_sigmoid_mul_mxfp8_proj,
+    )
+    from hyperflare_recipes.components.linear import QuantizedProjection
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+    if not getattr(mxfp8, "SUPPORTS_FUSED_SIGMOID_MUL_MXFP8", False):
+        pytest.skip("b12x lacks SUPPORTS_FUSED_SIGMOID_MUL_MXFP8")
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(99)
+    tokens, width, out_dim = 64, 1024, 512
+    x = torch.randn((tokens, width), generator=gen, device=device, dtype=torch.bfloat16)
+    proj_buf = torch.randn((tokens, 256 + width), generator=gen, device=device, dtype=torch.bfloat16)
+    gate = proj_buf[:, 256 : 256 + width]  # Strided view (16B aligned)
+    pos = torch.arange(tokens, device=device, dtype=torch.int64)
+    pos[-9:] = -1
+    w = quantize_bf16_linear_as_mxfp8(
+        torch.randn((out_dim, width), generator=gen, device=device, dtype=torch.bfloat16) * 0.05
+    )
+    out_decl = torch.empty((tokens, out_dim), device=device, dtype=torch.bfloat16)
+    ws = torch.empty(32 << 20, dtype=torch.uint8, device=device)
+
+    assert supports_fused_sigmoid_mul_mxfp8_proj(x, w, out_decl, activation_mode="quantized")
+
+    ps = PreparationSession(device=device)
+    fused = PreparedFusedSigmoidMulProj(
+        x, gate, w, out_decl, positions=pos, session=ps, name="test_sigmul_o", workspace=ws
+    ).functional(session=ps)
+    ref_proj = QuantizedProjection(
+        x, w, out_decl, session=ps, name="test_ref_o", workspace=ws, activation_mode="quantized"
+    ).functional(session=ps)
+
+    ref_gated = (torch.where((pos >= 0)[:, None], x, 0).float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    ref_gated = torch.where((pos >= 0)[:, None], ref_gated, 0).contiguous()
+    ref_out = ref_proj(ref_gated)
+
+    out_buf = torch.empty_like(ref_out)
+
+    def _step():
+        out_buf.copy_(fused(x, gate, positions=pos))
+
+    compiled = compile_forward(_step)
+    compiled()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        compiled()
+    out_buf.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(out_buf, ref_out, rtol=0, atol=0)

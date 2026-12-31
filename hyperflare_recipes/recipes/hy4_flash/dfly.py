@@ -592,20 +592,28 @@ class PreparedDFlyDraft:
         self.rotary = InterleavedMRoPE(weights.config, device)
         self.causal_mask = torch.tril(torch.ones((self.query_width, self.query_width), dtype=torch.bool, device=device))
 
-        self.block_embed = PreparedEmbedding(
-            weights.embedding,
-            torch.zeros(tokens, dtype=torch.int64, device=device),
-            self.scratch.embedding,
-            session=session,
-            name=f"{name}.embed",
-        ).functional(session=session, dynamic_inputs=True)
-        self.step_embed = PreparedEmbedding(
-            weights.embedding,
-            torch.zeros(batch, dtype=torch.int64, device=device),
-            self.scratch.step_hidden,
-            session=session,
-            name=f"{name}.step_embed",
-        ).functional(session=session, dynamic_inputs=True)
+        if getattr(weights, "host_embedding", False):
+            self.host_block_embed = weights.embedding_gather(rows=tokens, noise_token=self.mask_token_id)
+            self.host_step_embed = weights.embedding_gather(rows=batch)
+            self.block_embed = None
+            self.step_embed = None
+        else:
+            self.host_block_embed = None
+            self.host_step_embed = None
+            self.block_embed = PreparedEmbedding(
+                weights.embedding,
+                torch.zeros(tokens, dtype=torch.int64, device=device),
+                self.scratch.embedding,
+                session=session,
+                name=f"{name}.embed",
+            ).functional(session=session, dynamic_inputs=True)
+            self.step_embed = PreparedEmbedding(
+                weights.embedding,
+                torch.zeros(batch, dtype=torch.int64, device=device),
+                self.scratch.step_hidden,
+                session=session,
+                name=f"{name}.step_embed",
+            ).functional(session=session, dynamic_inputs=True)
 
         # Anchor fusion: slot0 (Hy4.0) or fuse012 (Hy4.1) over slots 0..2.
         self.mtp_enorm = PreparedRMSNorm(
@@ -877,7 +885,12 @@ class PreparedDFlyDraft:
 
         block_ids = torch.full((b, w), self.mask_token_id, dtype=torch.int64, device=device)
         block_ids[:, 0].copy_(anchor_tokens.clamp(0, VOCABULARY - 1))
-        embeds = self.block_embed(token_ids=block_ids.reshape(-1)).view(b, w, HIDDEN_SIZE)
+        flat_block_ids = block_ids.reshape(-1)
+        host_block_embed = getattr(self, "host_block_embed", None)
+        if host_block_embed is not None:
+            embeds = host_block_embed(flat_block_ids).view(b, w, HIDDEN_SIZE)
+        else:
+            embeds = self.block_embed(token_ids=flat_block_ids).view(b, w, HIDDEN_SIZE)
 
         # Fuse anchor embedding with target_hidden into slot 0 (and slots 1..2 for fuse012).
         anchors = embeds[:, 0].contiguous()
@@ -944,7 +957,13 @@ class PreparedDFlyDraft:
         gu_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply DFly2.1 low-rank logit correction conditioned on ``prev_tokens`` and ``slot_scale[step]``."""
-        prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
+        clamped_prev = prev_tokens.clamp(0, VOCABULARY - 1)
+        host_step_embed = getattr(self, "host_step_embed", None)
+        prev_embed = (
+            host_step_embed(clamped_prev)
+            if host_step_embed is not None
+            else self.step_embed(token_ids=clamped_prev)
+        ).to(slot_hidden.dtype)
         if gu_hidden is not None and getattr(self, "lc_gate_up_embed", None) is not None:
             gu = (gu_hidden + self.lc_gate_up_embed(self.lc_embed_norm(prev_embed))).contiguous()
         else:
@@ -967,7 +986,13 @@ class PreparedDFlyDraft:
         """Apply DFly2.0 hidden correction conditioned on ``prev_tokens`` and project through shared lm_head."""
         if not self.enable_hidden_correction:
             return self.head(slot_hidden)
-        prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1)).to(slot_hidden.dtype)
+        clamped_prev = prev_tokens.clamp(0, VOCABULARY - 1)
+        host_step_embed = getattr(self, "host_step_embed", None)
+        prev_embed = (
+            host_step_embed(clamped_prev)
+            if host_step_embed is not None
+            else self.step_embed(token_ids=clamped_prev)
+        ).to(slot_hidden.dtype)
         combined = torch.cat((self.hc_hidden_norm(slot_hidden), self.hc_embed_norm(prev_embed)), dim=-1).contiguous()
         gu = self.hc_gate_up(combined)
         corr_act_plan = getattr(self, "corr_act_plan", None)

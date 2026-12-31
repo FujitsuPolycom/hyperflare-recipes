@@ -51,6 +51,8 @@ _DFLY_STATE_ROW_BYTES = 19_871_488
 _GRAPH_BYTES = 3 << 30
 _VISION_BYTES = 933 << 20
 _VISION_SLOT_BYTES = 16384 * 3072 * 2
+# BF16 embed_tokens table: 120,832 x 3,072 x 2 B = 742,391,808 B (~708 MiB).
+_EMBED_BYTES = 120832 * 3072 * 2
 
 
 def _bf12_lm_head_weight_savings(rows: int = 120832, hidden_size: int = 3072) -> int:
@@ -401,6 +403,17 @@ class Hy4FlashParameters(RecipeParameters):
         draft_body_methods=("dfly2",),
         default_method="dfly2",
     )
+    host_embedding: bool = param(
+        False,
+        flag="--host-embedding",
+        group="capacity and compression",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="host_embedding",
+        dict_key="host_embedding",
+        default_label="device",
+        help="place BF16 embed_tokens in device-visible mapped host memory to save ~708 MiB of resident VRAM",
+        status_label=lambda v: "host embedding" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -438,7 +451,15 @@ class Hy4FlashParameters(RecipeParameters):
             weights_bytes -= _bf12_lm_head_weight_savings()
         if self.swa_kv_quantization.swa_kv_quantization == "mxfp8":
             weights_bytes -= _mxfp8_swa_kv_b_weight_savings()
+        if self.host_embedding:
+            weights_bytes -= _EMBED_BYTES
         return max(0, weights_bytes)
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        options = super().capacity_relief_options(attempt, context)
+        if not self.host_embedding and attempt(replace(self, host_embedding=True)) is not None:
+            options.append("--host-embedding")
+        return options
 
 
 def prepare(

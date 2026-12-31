@@ -19,8 +19,16 @@ from hyperflare_recipes.components.weights import (
     MLPWeights,
     quantize_bf16_linear_as_mxfp8,
     retained_storage_context,
+    transient_storage_context,
 )
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy, persistent_empty, persistent_zeros
+from ignition.preparation.persistent import (
+    active_core_storage,
+    allocated_tensor_bytes,
+    persistent_cat,
+    persistent_copy,
+    persistent_empty,
+    persistent_zeros,
+)
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -113,6 +121,24 @@ class DFlyWeights:
     draft_head: object | None = None
 
 
+def _park_embedding_on_host(
+    tensor: torch.Tensor,
+    device: torch.device,
+    *,
+    host_allocator=None,
+) -> tuple[torch.Tensor, object]:
+    """Copy a loaded BF16 embedding table into device-visible mapped host memory."""
+    if host_allocator is not None:
+        region = host_allocator("embed_tokens.weight", tuple(tensor.shape), tensor.dtype)
+        region.device_view.copy_(tensor)
+        return region.device_view, region
+    from ignition.preparation.storage_views import MappedHostAllocation
+
+    owner = MappedHostAllocation(tuple(tensor.shape), tensor.dtype, device)
+    owner.device_view.copy_(tensor)
+    return owner.device_view, owner
+
+
 @weight_container(("embedding", "norm", "hc_head", "head", "layers", "draft", "vision"))
 @dataclass(frozen=True)
 class ModelWeights:
@@ -127,6 +153,16 @@ class ModelWeights:
     vision: dict[str, torch.Tensor] | None
     allocated_bytes: int
     scale_scratch: tuple[torch.Tensor, ...] = ()
+    host_embedding: bool = False
+    host_embedding_owner: object | None = None
+
+    def embedding_gather(self, *, rows: int, noise_token: int | None = None):
+        """Return a ``HostRowGather`` for mapped host embeddings, or ``None`` when GPU-resident."""
+        if not self.host_embedding:
+            return None
+        from hyperflare_recipes.components.host_embedding import HostRowGather
+
+        return HostRowGather(self.embedding, rows=rows, noise_token=noise_token)
 
     @classmethod
     def load(
@@ -146,6 +182,8 @@ class ModelWeights:
         draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
         online_mxfp8_scope: str = "all",
+        host_embedding: bool = False,
+        host_allocator=None,
     ) -> ModelWeights:
         if lm_head_quantization not in (None, "bf12"):
             raise ValueError("Hy4-flash lm_head quantization must be None or 'bf12'")
@@ -204,7 +242,18 @@ class ModelWeights:
             quantize_head_mxfp8 = online_mxfp8 and online_mxfp8_scope in ("all", "draft-head")
             quantize_head_bf12 = lm_head_quantization == "bf12"
             temp_head = quantize_head_mxfp8 or quantize_head_bf12
-            embedding, norm = loader.load_tensors(("model.embed_tokens.weight", "model.norm.weight"))
+            host_embedding_owner = None
+            if host_embedding:
+                with transient_storage_context(active_core_storage()):
+                    temp_embed = loader.load_tensor("model.embed_tokens.weight", temporary=True)
+                    embedding, host_embedding_owner = _park_embedding_on_host(
+                        temp_embed, device, host_allocator=host_allocator
+                    )
+                    del temp_embed
+                torch.cuda.empty_cache()
+                norm = loader.load_tensor("model.norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("model.embed_tokens.weight", "model.norm.weight"))
             head_bf16 = loader.load_padded_tensor(
                 "lm_head.weight",
                 rows=shard.padded_partition(VOCABULARY, alignment=64),
@@ -248,6 +297,8 @@ class ModelWeights:
             vision=vis,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             scale_scratch=scale_scratch,
+            host_embedding=bool(host_embedding),
+            host_embedding_owner=host_embedding_owner,
         )
 
 

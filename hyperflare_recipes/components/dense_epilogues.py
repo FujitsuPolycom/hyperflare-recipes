@@ -1881,3 +1881,439 @@ class PreparedFusedActDown:
                 plan=self.plan,
             )
         return output if residual is None else output + residual
+
+
+def supports_fused_sigmoid_mul_mxfp8_proj(
+    source: torch.Tensor,
+    weight,
+    output: torch.Tensor,
+    *,
+    activation_mode: str,
+    session=None,
+) -> bool:
+    """True when ``source * sigmoid(gate)`` should fuse with MXFP8 quantization into ``mxfp8_mm_bases``."""
+    if not getattr(mxfp8, "SUPPORTS_FUSED_SIGMOID_MUL_MXFP8", False):
+        return False
+    if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+        return False
+    if sm103_projection.is_sm103(source.device):
+        return False
+    if source.device.type == "cuda" and not mxfp8.is_supported(source.device):
+        return False
+    if (
+        source.ndim != 2
+        or output.ndim != 2
+        or source.dtype != torch.bfloat16
+        or output.dtype != torch.bfloat16
+        or source.stride(1) != 1
+        or not output.is_contiguous()
+    ):
+        return False
+    rows, width = int(source.shape[0]), int(source.shape[1])
+    out_features = int(output.shape[1])
+    if (
+        rows <= 0
+        or width < 128
+        or width > 32768
+        or width % 128 != 0
+        or width != int(weight.in_features)
+        or width != int(weight.padded_in_features)
+        or out_features != int(weight.out_features)
+        or out_features % 8 != 0
+    ):
+        return False
+    return uses_quantized_dense_activation(
+        rows,
+        activation_mode=activation_mode,
+        session=session,
+        device=source.device,
+    )
+
+
+class PreparedFusedSigmoidMulProj:
+    """Single-launch SM120 fused ``x * sigmoid(gate)`` (+ optional row mask) + MXFP8 GEMM.
+
+    Eliminates the full-width BF16 intermediate write/read between attention output
+    gating and an MXFP8 ``o_proj`` while supporting strided ``gate`` slices and
+    optional ``positions >= 0`` row zeroing with PDL overlap.
+    """
+
+    is_fused_sigmoid_mul_proj = True
+    activation_mode = "quantized"
+
+    def __init__(
+        self,
+        source: torch.Tensor,
+        gate: torch.Tensor,
+        weight,
+        output: torch.Tensor,
+        *,
+        positions: torch.Tensor | None = None,
+        session,
+        name: str,
+        workspace: ScratchArena | torch.Tensor | None = None,
+        use_pdl: bool = True,
+    ) -> None:
+        if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+            raise TypeError("PreparedFusedSigmoidMulProj requires MXFP8LinearWeight")
+        self.weight = weight
+        self.output = output
+        self.workspace = workspace
+        self.preparation_arena = (
+            workspace if isinstance(workspace, ScratchArena) else None
+        )
+        self.rows = int(source.shape[0])
+        self.width = int(weight.in_features)
+        self.out_features = int(weight.out_features)
+        device = source.device
+        self.output_layout = None
+        self.workspace_nbytes = None
+
+        if positions is None:
+            self.pos_dtype = "none"
+        elif positions.dtype == torch.int64:
+            self.pos_dtype = "i64"
+        elif positions.dtype == torch.int32:
+            self.pos_dtype = "i32"
+        else:
+            raise ValueError(f"positions must be int32 or int64, got {positions.dtype}")
+
+        def _validate_tensor_workspace(tensor: torch.Tensor, req_bytes: int = 0) -> None:
+            if (
+                tensor.dtype != torch.uint8
+                or tensor.ndim != 1
+                or not tensor.is_contiguous()
+                or tensor.device != device
+                or (tensor.nbytes > 0 and tensor.data_ptr() % 4 != 0)
+                or tensor.nbytes % 4 != 0
+            ):
+                raise ValueError(
+                    "fused sigmoid_mul tensor workspace must be a 4-byte-aligned "
+                    "contiguous 1D uint8 tensor on the target device"
+                )
+            aligned = _align_streamk_nbytes(req_bytes)
+            if tensor.nbytes < aligned:
+                raise ValueError(
+                    f"fused sigmoid_mul workspace ({tensor.nbytes} B) is smaller "
+                    f"than required candidate workspace ({aligned} B)"
+                )
+
+        if workspace is not None and not isinstance(
+            workspace, (ScratchArena, torch.Tensor)
+        ):
+            raise TypeError(
+                f"unsupported fused sigmoid_mul workspace type: {type(workspace).__name__}"
+            )
+        if isinstance(workspace, torch.Tensor):
+            _validate_tensor_workspace(workspace)
+            query_workspace_nbytes: int | None = int(workspace.nbytes)
+        else:
+            query_workspace_nbytes = None
+        self._declared_workspace_nbytes = int(query_workspace_nbytes or 0)
+
+        packed = weight.weight
+        w_values = packed.values
+        w_scale_bytes = _scale_mma_physical_base(packed.scale_mma)
+        self.parts = (w_values, w_scale_bytes)
+        for tensor in (packed.values, packed.scale_rows, packed.scale_mma):
+            if tensor is not None:
+                record_numeric_tensor(tensor)
+
+        val_shape, _, mma_shape = mxfp8.dense_rows_storage_shapes(
+            self.rows, self.width
+        )
+        self.encoded_layout = (
+            (val_shape, torch.float8_e4m3fn),
+            (mma_shape, torch.uint8),
+        )
+
+        def _bases_from_workspace(ref_workspace):
+            if isinstance(ref_workspace, ScratchArena):
+                return ref_workspace.views(*self.encoded_layout)
+            return tuple(
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype in self.encoded_layout
+            )
+
+        def _make_lhs_views(active_q, active_sf):
+            return (
+                active_q.view(self.rows, self.width, 1),
+                _scale_mma_view_from_physical(active_sf),
+            )
+
+        q_decl, sf_decl = _bases_from_workspace(workspace)
+        self.encoded_bases = (q_decl, sf_decl)
+        self.sig_plan = mxfp8.plan_fused_sigmoid_mul(
+            mxfp8.FusedSigmoidMulCaps(
+                device=device,
+                max_m=self.rows,
+                width=self.width,
+                scale_layout="swizzled_128x4",
+                pos_dtype=self.pos_dtype,
+                emit_scale_rows=False,
+                use_pdl=bool(use_pdl),
+            )
+        )
+        raw_a = _make_lhs_views(q_decl, sf_decl)
+        raw_b = (w_values.view(self.out_features, self.width, 1), packed.scale_mma)
+        raw_out = output.view(self.rows, self.out_features, 1)
+        query = blockscaled.query_from_call(
+            raw_a,
+            raw_b,
+            out=raw_out,
+            ab_dtype="float8_e4m3fn",
+            sf_dtype="float8_e8m0fnu",
+            sf_vec_size=32,
+        )
+        query = replace(
+            query,
+            workspace_form="provided",
+            workspace_nbytes=query_workspace_nbytes,
+        )
+        self.plan = blockscaled.plan(query)
+        self.quantizer_plan = self.sig_plan
+
+        self._decl_refs: list[object] = [
+            source,
+            gate,
+            positions,
+            output,
+            workspace,
+            raw_b,
+        ]
+        decl_refs = self._decl_refs
+
+        def _candidate_workspace(ref_workspace, req_bytes: int = 0):
+            if isinstance(ref_workspace, ScratchArena):
+                return ref_workspace.tensor
+            if isinstance(ref_workspace, torch.Tensor):
+                _validate_tensor_workspace(ref_workspace, req_bytes)
+                return ref_workspace
+            if ref_workspace is None:
+                aligned = _align_streamk_nbytes(req_bytes)
+                return torch.empty(aligned, dtype=torch.uint8, device=device)
+            raise TypeError(
+                f"unsupported fused sigmoid_mul workspace type: {type(ref_workspace).__name__}"
+            )
+
+        def _prepare_sig(state):
+            ref_source, ref_gate, ref_pos, _, ref_workspace, _ = decl_refs
+            if ref_source is None or ref_gate is None:
+                raise RuntimeError(
+                    "fused sigmoid_mul declaration examples were already released"
+                )
+            if isinstance(ref_workspace, ScratchArena):
+                active_q, active_sf = _bases_from_workspace(ref_workspace)
+                owners = prime_owners(ref_workspace, ref_source, ref_gate, active_q, active_sf)
+                return PreparedCall(
+                    run=lambda: state.run(
+                        ref_source, ref_gate, active_q, active_sf, positions=ref_pos
+                    ),
+                    owners=owners,
+                )
+            active_q, active_sf = tuple(
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype in self.encoded_layout
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    ref_source, ref_gate, active_q, active_sf, positions=ref_pos
+                ),
+                owners=(),
+                priming_owners=(active_q, active_sf),
+            )
+
+        def _prepare_gemm(state):
+            _, _, _, ref_output, ref_workspace, ref_raw_b = decl_refs
+            if ref_output is None:
+                raise RuntimeError(
+                    "fused sigmoid_mul GEMM declaration examples were already released"
+                )
+            req_ws = int(getattr(state, "required_workspace", 0))
+            storage = _candidate_workspace(ref_workspace, req_ws)
+            if isinstance(ref_workspace, ScratchArena) and req_ws == 0:
+                active_q, active_sf = _bases_from_workspace(ref_workspace)
+                priming = ()
+                owners = prime_owners(ref_workspace, storage, active_q, active_sf)
+            else:
+                active_q, active_sf = tuple(
+                    torch.empty(shape, dtype=dtype, device=device)
+                    for shape, dtype in self.encoded_layout
+                )
+                priming = (active_q, active_sf)
+                owners = prime_owners(ref_workspace, storage)
+            active_lhs = _make_lhs_views(active_q, active_sf)
+            active_out = ref_output.view(self.rows, self.out_features, 1)
+            return PreparedCall(
+                run=lambda: state.run(
+                    *active_lhs,
+                    *ref_raw_b,
+                    None,
+                    active_out,
+                    storage.view(torch.float32),
+                    torch.bfloat16,
+                    None,
+                ),
+                owners=owners,
+                priming_owners=priming,
+            )
+
+        def _benchmark_gemm(state):
+            _, _, _, ref_output, ref_workspace, ref_raw_b = decl_refs
+            if ref_output is None:
+                raise RuntimeError(
+                    "fused sigmoid_mul GEMM declaration examples were already released"
+                )
+
+            def make_inputs():
+                tq = torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device)
+                tsf = torch.empty(mma_shape, dtype=torch.uint8, device=device)
+                seed_q = torch.ones(val_shape, dtype=torch.float8_e4m3fn, device=device)
+                seed_sf = torch.full(mma_shape, 127, dtype=torch.uint8, device=device)
+                lhs = _make_lhs_views(tq, tsf)
+                return tq, tsf, (seed_q, seed_sf), lhs, torch.empty_like(ref_output)
+
+            tq, tsf, seeds, lhs, trial_out = benchmark_resource(
+                session, ("fused_sigmoid_mul_mxfp8_proj", name), make_inputs
+            )
+            req_ws = int(getattr(state, "required_workspace", 0))
+            storage = _candidate_workspace(ref_workspace, req_ws)
+
+            def produce():
+                tq.copy_(seeds[0])
+                tsf.copy_(seeds[1])
+
+            return PreparedCall(
+                run=lambda: state.run(
+                    *lhs,
+                    *ref_raw_b,
+                    None,
+                    trial_out.view(self.rows, self.out_features, 1),
+                    storage.view(torch.float32),
+                    torch.bfloat16,
+                    None,
+                ),
+                produce=produce,
+                output=trial_out,
+                owners=(tq, tsf, seeds, trial_out, *prime_owners(ref_workspace, storage)),
+            )
+
+        declare(
+            session,
+            (
+                self.sig_plan.request(
+                    name=f"{name}.sigmoid_mul_quant",
+                    prepare_call=_prepare_sig,
+                ),
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_gemm,
+                    benchmark_call=_benchmark_gemm,
+                ),
+            ),
+        )
+
+        def _finalize_preparation() -> None:
+            ref_workspace = decl_refs[4]
+            decl_refs[:] = [None] * len(decl_refs)
+            if self.output is None:
+                declared_ws = self._declared_workspace_nbytes
+                self.workspace_nbytes = max(
+                    int(self.plan.memory_requirements().scratch_nbytes), declared_ws
+                )
+                self.workspace = None
+                self.encoded_bases = None
+                self.preparation_arena = None
+            else:
+                nbytes = self.plan.memory_requirements().scratch_nbytes
+                self.workspace = scratch_storage(
+                    ref_workspace, nbytes=nbytes, device=device
+                )
+                self.encoded_bases = tuple(
+                    torch.empty(shape, dtype=dtype, device=device)
+                    for shape, dtype in self.encoded_layout
+                )
+
+        register_finalizer(
+            session,
+            _finalize_preparation,
+            workspace=self.preparation_arena,
+        )
+
+    def functional(self, *, session):
+        if self.output is not None:
+            self.output_layout = (
+                tuple(self.output.shape),
+                self.output.stride(),
+                self.output.dtype,
+            )
+            self.output = None
+            self.encoded_bases = None
+            self.workspace = None
+            register_finalizer(
+                session, self._finalize_functional, workspace=self.preparation_arena
+            )
+        return self
+
+    def _finalize_functional(self) -> None:
+        self._decl_refs[:] = [None] * len(self._decl_refs)
+        declared_ws = self._declared_workspace_nbytes
+        self.workspace_nbytes = max(
+            int(self.plan.memory_requirements().scratch_nbytes), declared_ws
+        )
+        self.workspace = None
+        self.encoded_bases = None
+        self.preparation_arena = None
+
+    def __call__(
+        self,
+        source: torch.Tensor,
+        gate: torch.Tensor,
+        *,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.output is None:
+            if self.workspace_nbytes is None:
+                raise RuntimeError(
+                    "functional PreparedFusedSigmoidMulProj requires preparation before execution"
+                )
+            shape, stride, dtype = self.output_layout
+            output = torch.empty_strided(
+                shape, stride, dtype=dtype, device=source.device
+            )
+            workspace = torch.empty(
+                self.workspace_nbytes, dtype=torch.uint8, device=source.device
+            )
+            q_a = torch.empty(
+                self.encoded_layout[0][0],
+                dtype=self.encoded_layout[0][1],
+                device=source.device,
+            )
+            sf_a = torch.empty(
+                self.encoded_layout[1][0],
+                dtype=self.encoded_layout[1][1],
+                device=source.device,
+            )
+        else:
+            output = self.output
+            workspace = self.workspace
+            q_a, sf_a = self.encoded_bases
+
+        mxfp8.run_fused_sigmoid_mul(
+            plan=self.sig_plan,
+            x=source,
+            gate=gate,
+            q_out=q_a,
+            scale_out=sf_a,
+            positions=positions,
+        )
+        gemm.mxfp8_mm_bases(
+            q_a,
+            sf_a,
+            self.parts[0],
+            self.parts[1],
+            output,
+            workspace,
+            plan=self.plan,
+        )
+        return output

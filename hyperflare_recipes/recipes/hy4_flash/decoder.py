@@ -336,14 +336,19 @@ class PreparedDecoder:
 
         self.table_requests = PreparedTableRequests(tables, metadata, pool)
         self.rotary = InterleavedMRoPE(weights.config, scratch.embedding.device)
-        self.embedding = PreparedEmbedding(
-            weights.embedding,
-            metadata.token_ids,
-            scratch.embedding,
-            num_rows=metadata.live_counts[:1],
-            session=session,
-            name=f"{name}.embedding",
-        ).functional(session=session, dynamic_inputs=True)
+        if getattr(weights, "host_embedding", False):
+            self.host_embedding = weights.embedding_gather(rows=metadata.token_ids.numel())
+            self.embedding = None
+        else:
+            self.host_embedding = None
+            self.embedding = PreparedEmbedding(
+                weights.embedding,
+                metadata.token_ids,
+                scratch.embedding,
+                num_rows=metadata.live_counts[:1],
+                session=session,
+                name=f"{name}.embedding",
+            ).functional(session=session, dynamic_inputs=True)
 
         self.dfly_index_layers: tuple[int, ...] = (
             weights.config.draft.target_index_layers
@@ -491,7 +496,11 @@ class PreparedDecoder:
         m = metadata
         raw_history = self.table_requests(m)
         tokens = m.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
-        embedding = self.embedding(token_ids=tokens, num_rows=m.live_counts[:1])
+        host_embed = getattr(self, "host_embedding", None)
+        if host_embed is not None:
+            embedding = host_embed(tokens, m.live_counts[:1])
+        else:
+            embedding = self.embedding(token_ids=tokens, num_rows=m.live_counts[:1])
         if self.vision is not None:
             self.vision.inject(m, embedding)
 

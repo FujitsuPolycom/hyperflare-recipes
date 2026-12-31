@@ -207,6 +207,10 @@ class PreparationConfig(BasePreparationConfig):
     def draft_body_quantization(self) -> str | None:
         return self.parameters.draft_quantization.draft_body_quantization
 
+    @property
+    def host_embedding(self) -> bool:
+        return self.parameters.host_embedding
+
     def __post_init__(self):
         if not isinstance(self.parameters, Hy4FlashParameters):
             raise TypeError("Hy4-flash PreparationConfig requires Hy4FlashParameters")
@@ -364,6 +368,8 @@ def prepare_rank(
                 draft_body_quantization=config.draft_body_quantization,
                 online_mxfp8=config.online_mxfp8,
                 online_mxfp8_scope=config.online_mxfp8_scope,
+                host_embedding=config.host_embedding,
+                host_allocator=core_storage.host_allocate if core_storage is not None else None,
             )
             from ignition.preparation.host_memory import release_page_cache
 
@@ -528,6 +534,8 @@ def _prepare_rank_after_tables(
             identity_payload["engram_encodings"] = [spec.encoding for spec in tables.specs]
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
+        if config.host_embedding:
+            identity_payload["host_embedding"] = True
         if config.online_mxfp8:
             identity_payload["online_mxfp8"] = True
             if config.online_mxfp8_scope != "all":
@@ -933,7 +941,8 @@ def _prepare_rank_after_tables(
         "device": config.devices[0],
         "weights_bytes": weights.allocated_bytes,
         "expert_scale_compression": config.expert_scale_compression,
-        "mapped_host_bytes": 0,
+        "mapped_host_bytes": weights.embedding.nbytes if weights.host_embedding else 0,
+        "host_embedding": config.host_embedding,
         "offloaded_bytes": sum(src.nbytes for pair in tables.sources.values() for src in pair),
         "continuation_bytes": pool.backing.nbytes,
         "state_rows": state_rows,
@@ -1007,7 +1016,16 @@ def _prepare_rank_after_tables(
             vision_prefill,
             feature_pool,
         ),
-        close_resources=tuple(c for c in (scoring, grammar_delivery, tables) if c is not None),
+        close_resources=tuple(
+            c
+            for c in (
+                scoring,
+                grammar_delivery,
+                tables,
+                weights.host_embedding_owner if hasattr(weights.host_embedding_owner, "close") else None,
+            )
+            if c is not None
+        ),
     )
 
 

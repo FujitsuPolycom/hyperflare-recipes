@@ -2058,3 +2058,56 @@ def test_engram_staged_dir_survives_export_close_and_cleans_on_drop(tmp_path):
         gc.collect()
     assert not export_path.exists()
     assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+
+
+def test_hy4_flash_host_embedding_parameter_and_weight_savings():
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.hy4_flash.recipe import RECIPE, _EMBED_BYTES
+
+    base_params = RECIPE.parameters
+    assert base_params.host_embedding is False
+    host_params = replace(base_params, host_embedding=True)
+    from ignition.parameters import ParameterContext
+
+    ctx = ParameterContext(checkpoint=RECIPE.checkpoints[0])
+    base_w = base_params.adjust_weights_bytes(90_000_000_000, ctx)
+    host_w = host_params.adjust_weights_bytes(90_000_000_000, ctx)
+    assert base_w - host_w == _EMBED_BYTES
+
+
+def test_hy4_flash_prefill_and_verify_dense_activation_mode():
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.recipes.hy4_flash.config import prefill_dense_activation_mode
+
+    class _FakeMXFP8(MXFP8LinearWeight):
+        def __init__(self, n, k):
+            self._n = n
+            self._k = k
+
+        @property
+        def out_features(self):
+            return self._n
+
+        @property
+        def in_features(self):
+            return self._k
+
+    sess = SimpleNamespace(native_dense_activations=False)
+    shared_dn = _FakeMXFP8(3072, 1536)  # 4.72M
+    sparse_qb = _FakeMXFP8(8192, 1024)  # 8.39M
+    swa_oproj = _FakeMXFP8(3072, 16384)  # 50.33M
+    tiny = _FakeMXFP8(512, 512)  # 0.26M
+
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=shared_dn) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=sparse_qb) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=swa_oproj) == "quantized"
+    assert prefill_dense_activation_mode(sess, mode="prefill", weight=tiny) == "a16"
+
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=swa_oproj) == "auto"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=sparse_qb) == "a16"
+    assert prefill_dense_activation_mode(sess, mode="verify", weight=shared_dn) == "a16"
+
+    assert prefill_dense_activation_mode(sess, mode="decode", weight=swa_oproj) == "a16"

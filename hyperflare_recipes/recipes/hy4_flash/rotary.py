@@ -6,10 +6,117 @@
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.triton import warmup_triton
 
 from .config import QK_ROPE_HEAD_DIM
+
+
+@triton.jit
+def _rotary_tail_inplace_kernel(
+    Q_PTR,
+    COS_PTR,
+    SIN_PTR,
+    stride_qt,
+    stride_qh,
+    stride_ct,
+    stride_st,
+    HEADS: tl.constexpr,
+    OFFSET: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_hb = tl.program_id(1).to(tl.int64)
+    h = pid_hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h < HEADS
+    p = tl.arange(0, 32)
+    c0 = tl.load(COS_PTR + pid_t * stride_ct + 2 * p).to(tl.float32)
+    c1 = tl.load(COS_PTR + pid_t * stride_ct + 2 * p + 1).to(tl.float32)
+    s0 = tl.load(SIN_PTR + pid_t * stride_st + 2 * p).to(tl.float32)
+    s1 = tl.load(SIN_PTR + pid_t * stride_st + 2 * p + 1).to(tl.float32)
+    base = Q_PTR + pid_t * stride_qt + h[:, None] * stride_qh + OFFSET
+    x0 = tl.load(base + 2 * p[None, :], mask=h_mask[:, None]).to(tl.float32)
+    x1 = tl.load(base + 2 * p[None, :] + 1, mask=h_mask[:, None]).to(tl.float32)
+    y0 = (x0 * c0[None, :] - x1 * s0[None, :]).to(tl.bfloat16)
+    y1 = (x1 * c1[None, :] + x0 * s1[None, :]).to(tl.bfloat16)
+    tl.store(base + 2 * p[None, :], y0, mask=h_mask[:, None])
+    tl.store(base + 2 * p[None, :] + 1, y1, mask=h_mask[:, None])
+
+
+def warmup_rotary_tail_inplace(
+    q: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    offset: int,
+) -> None:
+    """Warm up the in-place tail-64 interleaved rotary kernel before graph capture."""
+    if isinstance(q, torch._subclasses.FakeTensor) or not q.is_cuda:
+        return
+    tokens, heads, head_dim = q.shape
+    if tokens == 0 or heads == 0:
+        return
+    if head_dim - offset != QK_ROPE_HEAD_DIM:
+        raise ValueError(f"rotary tail expects 64 trailing dims, got {head_dim - offset}")
+    block_h = min(8, triton.next_power_of_2(heads))
+    compiled = warmup_triton(
+        _rotary_tail_inplace_kernel,
+        (
+            q,
+            cos,
+            sin,
+            q.stride(0),
+            q.stride(1),
+            cos.stride(0),
+            sin.stride(0),
+            heads,
+            offset,
+            block_h,
+        ),
+        (tokens, triton.cdiv(heads, block_h)),
+        num_warps=4,
+    )
+    compiled._init_handles()
+
+
+@torch.library.custom_op("flare::hy4_rotary_tail_inplace", mutates_args=("q",))
+def rotary_tail_inplace(
+    q: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    offset: int,
+) -> None:
+    """Rotate ``q[:, :, offset:offset+64]`` in-place in FP32, avoiding a full-Q copy."""
+    tokens, heads, head_dim = q.shape
+    if tokens == 0 or heads == 0:
+        return
+    if head_dim - offset != QK_ROPE_HEAD_DIM:
+        raise ValueError(f"rotary tail expects 64 trailing dims, got {head_dim - offset}")
+    if not q.is_cuda or q.dtype != torch.bfloat16:
+        q[:, :, offset:].copy_(InterleavedMRoPE.apply(q[:, :, offset:], cos, sin))
+        return
+    block_h = min(8, triton.next_power_of_2(heads))
+    _rotary_tail_inplace_kernel[(tokens, triton.cdiv(heads, block_h))](
+        q,
+        cos,
+        sin,
+        q.stride(0),
+        q.stride(1),
+        cos.stride(0),
+        sin.stride(0),
+        HEADS=heads,
+        OFFSET=offset,
+        BLOCK_H=block_h,
+        num_warps=4,
+    )
+
+
+@rotary_tail_inplace.register_fake
+def _fake_rotary_tail_inplace(q, cos, sin, offset):
+    pass
 
 
 class InterleavedMRoPE:

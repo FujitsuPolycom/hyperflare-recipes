@@ -11,6 +11,10 @@ import math
 import torch
 from b12x.attention import dense_mla, sparse_mla
 
+from hyperflare_recipes.components.dense_epilogues import (
+    PreparedFusedSigmoidMulProj,
+    supports_fused_sigmoid_mul_mxfp8_proj,
+)
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.linear import (
     BatchedQuantizedProjection,
@@ -55,6 +59,7 @@ from .config import (
     prefill_dense_activation_mode,
 )
 from .indexer import IndexScratch, PreparedCompressedIndexer
+from .rotary import rotary_tail_inplace, warmup_rotary_tail_inplace
 from .pool import PAGE_TOKENS, SPARSE_RECORD_BYTES, SWA_RECORD_WIDTH
 
 QK_HEAD_DIM = QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM  # 256
@@ -443,15 +448,39 @@ class PreparedSparseAttention:
                 activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["gate"]),
             ).functional(session=session)
         )
-        self.o_proj = prepare_projection(
+        o_act_mode = prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"])
+        sp_gate_decl = (
+            proj_buf[:, _QKV_BASE_WIDTH : _QKV_BASE_WIDTH + SPARSE_HEADS * V_HEAD_DIM]
+            if self.fused_gate
+            else scratch.gate_sparse
+        )
+        self.fused_o_proj = supports_fused_sigmoid_mul_mxfp8_proj(
             scratch.expanded_sparse.view(tokens, -1),
             weights["o_proj"],
             scratch.o_proj_out,
+            activation_mode=o_act_mode,
             session=session,
-            name=f"{name}.o_proj",
-            workspace=workspace,
-            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"]),
-        ).functional(session=session)
+        )
+        if self.fused_o_proj:
+            self.o_proj = PreparedFusedSigmoidMulProj(
+                scratch.expanded_sparse.view(tokens, -1),
+                sp_gate_decl,
+                weights["o_proj"],
+                scratch.o_proj_out,
+                session=session,
+                name=f"{name}.o_proj",
+                workspace=workspace,
+            ).functional(session=session)
+        else:
+            self.o_proj = prepare_projection(
+                scratch.expanded_sparse.view(tokens, -1),
+                weights["o_proj"],
+                scratch.o_proj_out,
+                session=session,
+                name=f"{name}.o_proj",
+                workspace=workspace,
+                activation_mode=o_act_mode,
+            ).functional(session=session)
         self.post_proj_norm = (
             PreparedRMSNorm(
                 scratch.o_proj_out,
@@ -631,8 +660,11 @@ class PreparedSparseAttention:
 
         if gate is None:
             gate = self.gate_proj(source)
-        gated = (expanded * torch.sigmoid(gate)).contiguous()
-        projected_out = self.o_proj(gated)
+        if self.fused_o_proj:
+            projected_out = self.o_proj(expanded, gate)
+        else:
+            gated = (expanded * torch.sigmoid(gate)).contiguous()
+            projected_out = self.o_proj(gated)
         output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
         return output, pending_record, pools
 
@@ -755,15 +787,40 @@ class PreparedSlidingAttention:
                 activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["gate"]),
             ).functional(session=session)
         )
-        self.o_proj = prepare_projection(
+        o_act_mode = prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"])
+        swa_gate_decl = (
+            proj_buf[:, _QKV_BASE_WIDTH : _QKV_BASE_WIDTH + SWA_HEADS * V_HEAD_DIM]
+            if self.fused_gate
+            else scratch.gate_swa
+        )
+        self.fused_o_proj = supports_fused_sigmoid_mul_mxfp8_proj(
             scratch.expanded_swa.view(tokens, -1),
             weights["o_proj"],
             scratch.o_proj_out,
+            activation_mode=o_act_mode,
             session=session,
-            name=f"{name}.o_proj",
-            workspace=workspace,
-            activation_mode=prefill_dense_activation_mode(session, mode=mode, weight=weights["o_proj"]),
-        ).functional(session=session)
+        )
+        if self.fused_o_proj:
+            self.o_proj = PreparedFusedSigmoidMulProj(
+                scratch.expanded_swa.view(tokens, -1),
+                swa_gate_decl,
+                weights["o_proj"],
+                scratch.o_proj_out,
+                positions=metadata.positions if self.use_unabsorbed else None,
+                session=session,
+                name=f"{name}.o_proj",
+                workspace=workspace,
+            ).functional(session=session)
+        else:
+            self.o_proj = prepare_projection(
+                scratch.expanded_swa.view(tokens, -1),
+                weights["o_proj"],
+                scratch.o_proj_out,
+                session=session,
+                name=f"{name}.o_proj",
+                workspace=workspace,
+                activation_mode=o_act_mode,
+            ).functional(session=session)
         self.post_proj_norm = (
             PreparedRMSNorm(
                 scratch.o_proj_out,
@@ -827,6 +884,12 @@ class PreparedSlidingAttention:
                 kv_out_decl[:, : SWA_HEADS * QK_NOPE_HEAD_DIM],
                 staged_rope_decl,
                 k_unabs_decl,
+            )
+            warmup_rotary_tail_inplace(
+                scratch.q_swa,
+                staged_rope_decl[:tokens],
+                staged_rope_decl[:tokens],
+                offset=QK_NOPE_HEAD_DIM,
             )
 
             self.kv_b_proj = prepare_projection(
@@ -989,12 +1052,10 @@ class PreparedSlidingAttention:
 
         q_raw = self.q_b(q_resid).view(tokens, SWA_HEADS, QK_HEAD_DIM)
         del q_resid
-        q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
-        q_rope_rot = self.rotary.apply(q_rope, cos, sin)
 
         if self.use_unabsorbed:
-            q_unabs = torch.cat((q_nope, q_rope_rot), dim=-1).contiguous()
-            del q_raw, q_nope, q_rope, q_rope_rot
+            rotary_tail_inplace(q_raw, cos, sin, QK_NOPE_HEAD_DIM)
+            q_unabs = q_raw
 
             # Stage chronological prior ring history + current chunk records before committing new tokens.
             staged_nope = torch.empty((self.kv_tot, KV_LORA_RANK), dtype=dtype, device=source.device)
@@ -1048,15 +1109,20 @@ class PreparedSlidingAttention:
             cu_k = torch.cat((zero_i32, (hist_len + seq_len).to(torch.int32).view(1)))
             expanded = self.unabsorbed_attention(q_unabs, k_unabs, v_unabs, cu_q, cu_k=cu_k).view(tokens, -1)
             del q_unabs, k_unabs, v_unabs, kv_out
-            expanded = torch.where((m.positions >= 0)[:, None], expanded, 0)
 
             if gate is None:
                 gate = self.gate_proj(source)
-            gated = (expanded * torch.sigmoid(gate)).contiguous()
-            projected_out = self.o_proj(gated)
+            if self.fused_o_proj:
+                projected_out = self.o_proj(expanded, gate, positions=m.positions)
+            else:
+                expanded = torch.where((m.positions >= 0)[:, None], expanded, 0)
+                gated = (expanded * torch.sigmoid(gate)).contiguous()
+                projected_out = self.o_proj(gated)
             output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
             return output, commit_record, None
 
+        q_nope, q_rope = q_raw.split((QK_NOPE_HEAD_DIM, QK_ROPE_HEAD_DIM), dim=-1)
+        q_rope_rot = self.rotary.apply(q_rope, cos, sin)
         q_absorbed = torch.empty((tokens, SWA_HEADS, SWA_RECORD_WIDTH), dtype=dtype, device=source.device)
         q_absorbed[:, :, KV_LORA_RANK:].copy_(q_rope_rot)
         del q_rope_rot
@@ -1133,8 +1199,11 @@ class PreparedSlidingAttention:
 
         if gate is None:
             gate = self.gate_proj(source)
-        gated = (expanded * torch.sigmoid(gate)).contiguous()
-        projected_out = self.o_proj(gated)
+        if self.fused_o_proj:
+            projected_out = self.o_proj(expanded, gate)
+        else:
+            gated = (expanded * torch.sigmoid(gate)).contiguous()
+            projected_out = self.o_proj(gated)
         output = projected_out if self.post_proj_norm is None else self.post_proj_norm(projected_out)
         return output, commit_record, None
 

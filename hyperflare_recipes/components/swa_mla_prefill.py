@@ -806,22 +806,35 @@ def _pack_swa_unabsorbed_k_kernel(
     stride_rt,
     stride_ot,
     stride_oh,
+    HEADS: tl.constexpr,
     D_NOPE: tl.constexpr,
     D_ROPE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
-    pid_h = tl.program_id(1).to(tl.int64)
-    base_n = K_NOPE_PTR + pid_t * stride_nt + pid_h * D_NOPE
+    pid_hb = tl.program_id(1).to(tl.int64)
+    h = pid_hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h < HEADS
+    base_n = K_NOPE_PTR + pid_t * stride_nt + h[:, None] * D_NOPE
     base_r = K_ROPE_PTR + pid_t * stride_rt
-    base_o = K_OUT_PTR + pid_t * stride_ot + pid_h * stride_oh
-    # D_NOPE == 192 (128 + 64) and D_ROPE == 64; handle arbitrary multiples of 64.
+    base_o = K_OUT_PTR + pid_t * stride_ot + h[:, None] * stride_oh
+    # D_NOPE == 192 and D_ROPE == 64; handle arbitrary multiples of 64 with 2D vectorized
+    # 128-bit transfers and evict_first streaming on dead K_NOPE reads.
     c64 = tl.arange(0, 64)
     for off in tl.static_range(0, D_NOPE, 64):
-        vals = tl.load(base_n + off + c64)
-        tl.store(base_o + off + c64, vals)
+        vals = tl.load(base_n + off + c64[None, :], mask=h_mask[:, None], eviction_policy="evict_first")
+        tl.store(base_o + off + c64[None, :], vals, mask=h_mask[:, None])
     for off in tl.static_range(0, D_ROPE, 64):
         vr = tl.load(base_r + off + c64)
-        tl.store(base_o + D_NOPE + off + c64, vr)
+        tl.store(
+            base_o + D_NOPE + off + c64[None, :],
+            tl.broadcast_to(vr[None, :], (BLOCK_H, 64)),
+            mask=h_mask[:, None],
+        )
+
+
+def _pack_swa_block_h(heads: int) -> int:
+    return min(8, triton.next_power_of_2(heads))
 
 
 def warmup_pack_swa_unabsorbed_k(
@@ -837,6 +850,7 @@ def warmup_pack_swa_unabsorbed_k(
     d_nope = qk_dim - d_rope
     if kv_tot == 0 or heads == 0:
         return
+    block_h = _pack_swa_block_h(heads)
     compiled = warmup_triton(
         _pack_swa_unabsorbed_k_kernel,
         (
@@ -847,10 +861,12 @@ def warmup_pack_swa_unabsorbed_k(
             k_rope.stride(0),
             k_out.stride(0),
             k_out.stride(1),
+            heads,
             d_nope,
             d_rope,
+            block_h,
         ),
-        (kv_tot, heads),
+        (kv_tot, triton.cdiv(heads, block_h)),
         num_warps=4,
     )
     compiled._init_handles()
@@ -868,7 +884,8 @@ def pack_swa_unabsorbed_k(
     d_nope = qk_dim - d_rope
     if kv_tot == 0 or heads == 0:
         return
-    _pack_swa_unabsorbed_k_kernel[(kv_tot, heads)](
+    block_h = _pack_swa_block_h(heads)
+    _pack_swa_unabsorbed_k_kernel[(kv_tot, triton.cdiv(heads, block_h))](
         k_nope,
         k_rope,
         k_out,
@@ -876,8 +893,10 @@ def pack_swa_unabsorbed_k(
         k_rope.stride(0),
         k_out.stride(0),
         k_out.stride(1),
+        HEADS=heads,
         D_NOPE=d_nope,
         D_ROPE=d_rope,
+        BLOCK_H=block_h,
         num_warps=4,
     )
 
