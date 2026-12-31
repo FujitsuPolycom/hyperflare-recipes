@@ -182,7 +182,7 @@ class ModelWeights:
         draft_head_quantization: str | None = None,
         draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
-        online_mxfp8_scope: str = "all",
+        online_mxfp8_scope: str = "target-dense",
         host_embedding: bool = False,
         host_allocator=None,
         minimal_tp2: bool = False,
@@ -331,7 +331,7 @@ class Hy4WeightLoader(DirectWeightLoader):
         expert_prefill_terms: int | None = 2,
         draft_body_quantization: str | None = None,
         online_mxfp8: bool = False,
-        online_mxfp8_scope: str = "all",
+        online_mxfp8_scope: str = "target-dense",
         minimal_tp2: bool = False,
         shard_draft: bool = False,
         shard_engram: bool = False,
@@ -409,6 +409,12 @@ class Hy4WeightLoader(DirectWeightLoader):
     @property
     def _quantize_target_dense(self) -> bool:
         return self.online_mxfp8 and self.online_mxfp8_scope in ("all", "target-dense")
+
+    @property
+    def _quantize_dsa_o_proj(self) -> bool:
+        # Pair 2 Exp 1 KL gate (0.0415 HOLD on chat): keep 12x DSA o_proj in exact BF16
+        # under default --online-mxfp8 (scope='target-dense'); quantize only under explicit 'all'.
+        return self.online_mxfp8 and self.online_mxfp8_scope == "all"
 
     @property
     def _quantize_draft_dense(self) -> bool:
@@ -759,6 +765,7 @@ class Hy4WeightLoader(DirectWeightLoader):
         fuse_gate: bool = False,
         indexer_prefix: str | None = None,
         allow_mxfp8: bool = False,
+        allow_o_proj_mxfp8: bool | None = None,
         allow_bf12: bool = False,
         allow_nvfp4: bool = False,
         require_post_proj_norm: bool = True,
@@ -842,7 +849,11 @@ class Hy4WeightLoader(DirectWeightLoader):
             "fused_gate": fused_gate,
             "fused_indexer_projs": fused_indexer,
             "o_proj": self._load_opt_mxfp8(
-                f"{prefix}.o_proj", columns=o_cols, allow=allow_mxfp8, bf12=allow_bf12, nvfp4=allow_nvfp4
+                f"{prefix}.o_proj",
+                columns=o_cols,
+                allow=allow_mxfp8 if allow_o_proj_mxfp8 is None else allow_o_proj_mxfp8,
+                bf12=allow_bf12,
+                nvfp4=allow_nvfp4,
             ),
             "q_norm": self.load_tensor(f"{prefix}.q_a_layernorm.weight"),
             "kv_norm": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
@@ -975,6 +986,7 @@ class Hy4WeightLoader(DirectWeightLoader):
             fuse_gate=True,
             indexer_prefix=f"{p}.self_attn.compressed_indexer" if is_idx else None,
             allow_mxfp8=allow_dense,
+            allow_o_proj_mxfp8=self._quantize_dsa_o_proj if is_idx else allow_dense,
             split_swa_kv_b=not is_idx,
             quantize_swa_kv_b_mxfp8=(not is_idx and self.swa_kv_quantization == "mxfp8"),
             shard_heads=self.full_tp2,

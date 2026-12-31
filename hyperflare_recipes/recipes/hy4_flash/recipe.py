@@ -394,7 +394,7 @@ class Hy4FlashParameters(RecipeParameters):
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         enabled=False,
-        default_scope="draft-head",
+        default_scope="target-dense",
         supported_scopes=("all", "target-dense", "draft", "draft-head"),
         inherit_dflash2_draft_body=False,
     )
@@ -595,7 +595,7 @@ RECIPE = Recipe(
     page_tokens=256,
     parameters=Hy4FlashParameters(
         max_concurrency=8,
-        max_concurrency_limit=16,
+        max_concurrency_limit=32,
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=48),
         vision=VisionParameters(separable_encoder=True),

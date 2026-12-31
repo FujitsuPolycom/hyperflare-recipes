@@ -509,9 +509,14 @@ def test_ihc_8split_math_matches_reference_exactly():
 
 
 def test_compressed_indexer_prefill_fused_and_decode_splitk_wiring():
-    """Verify fp8_prefill_fused (6.8x-9.1x) + decode split-K (4.7x-13.2x) wiring for 16-head Hy4.1."""
+    """Verify fp8_prefill_fused (6.8x-9.1x) + decode split-K + Patch 03 16-head grouped decode."""
     from b12x.attention._shared.fused_indexer_scratch import default_fused_ctas_per_group
-    from b12x.attention.dsa_indexer.fp8_grouped_decode import _MAX_HEADS as GROUPED_DECODE_MAX_HEADS
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import (
+        _INLINE_MAX_HEADS,
+        _MAX_HEADS as GROUPED_DECODE_MAX_HEADS,
+        _Q_HEAD_CHUNK,
+        supports_fp8_grouped_decode,
+    )
     from b12x.attention.dsa_indexer.fused_indexer import resolve_fused_indexer_path
     from hyperflare_recipes.components.indexer import supports_fp8_prefill_fused_route
 
@@ -529,8 +534,13 @@ def test_compressed_indexer_prefill_fused_and_decode_splitk_wiring():
     assert default_fused_ctas_per_group(num_rows=4, max_pages=1024, num_sms=48) == 12
     assert default_fused_ctas_per_group(num_rows=8, max_pages=1024, num_sms=48) == 6
 
-    # 3. Documented SMEM head cap on fp8_grouped_decode (14 < 16; needs GPU re-verification to lift).
-    assert GROUPED_DECODE_MAX_HEADS == 14
+    # 3. Patch 03: 8-head chunked Q streaming lifts fp8_grouped_decode _MAX_HEADS 14 -> 16 (83.4 KiB SMEM).
+    assert _INLINE_MAX_HEADS == 14
+    assert _Q_HEAD_CHUNK == 8
+    assert GROUPED_DECODE_MAX_HEADS == 16
+    assert supports_fp8_grouped_decode(
+        num_heads=16, head_dim=128, page_size=64, topk=512, has_request_ids=True
+    )
 
 
 def test_pair1_silicon_bringup_fixes_regression(tmp_path):
@@ -573,12 +583,12 @@ def test_pair1_silicon_bringup_fixes_regression(tmp_path):
     t0 = engram.Tables(
         specs=(spec,), token_map=(0,), pad_token_id=0, compressed_vocabulary=1,
         sources={1: src_pair}, inputs={}, mailboxes={}, sequence=None, timings=None,
-        head_range=(0, 8),
+        head_range=(0, 8), world_size=2,
     )
     t1 = engram.Tables(
         specs=(spec,), token_map=(0,), pad_token_id=0, compressed_vocabulary=1,
         sources={1: src_pair}, inputs={}, mailboxes={}, sequence=None, timings=None,
-        head_range=(8, 16),
+        head_range=(8, 16), world_size=2,
     )
     c0 = t0.resident_catalog()["tables"][0]
     c1 = t1.resident_catalog()["tables"][0]
@@ -588,5 +598,165 @@ def test_pair1_silicon_bringup_fixes_regression(tmp_path):
     assert w0["offset"] == 1024 and w0["nbytes"] == sum(primes[:8]) * 48
     assert w1["offset"] == 1024 + sum(primes[:8]) * 48 and w1["nbytes"] == sum(primes[8:]) * 48
     assert w0["nbytes"] + w1["nbytes"] == spec.rows * 48
-    m1 = t1.export_metadata()["tables"][0]
-    assert m1["rows"] == sum(primes[8:]) and m1["hash"]["offsets"][0] == 0
+
+    # 4. Helios-native partitioned shards export contract (zero Rust changes needed!).
+    meta = t0.export_metadata()
+    tbl = meta["tables"][0]
+    assert tbl["rows"] == spec.rows
+    assert "weights" not in tbl and "scales" not in tbl
+    assert tbl["hash"]["orders"] == [2] * 8 + [3] * 8
+    assert len(tbl["hash"]["primes"]) == ENGRAM_HEADS
+    assert len(tbl["hash"]["offsets"]) == ENGRAM_HEADS
+    assert tbl["hash"]["offsets"] == list(offsets)
+    assert len(tbl["shards"]) == 2
+    s0, s1 = tbl["shards"]
+    assert s0["rank"] == 0 and s0["first_row"] == 0 and s0["rows"] == sum(primes[:8])
+    assert s1["rank"] == 1 and s1["first_row"] == sum(primes[:8]) and s1["rows"] == sum(primes[8:])
+    assert s0["rows"] + s1["rows"] == tbl["rows"]
+    assert s0["weights"][0]["offset"] == 1024 and s0["weights"][0]["nbytes"] == sum(primes[:8]) * 48
+    assert s1["weights"][0]["offset"] == 1024 + sum(primes[:8]) * 48 and s1["weights"][0]["nbytes"] == sum(primes[8:]) * 48
+    assert s0["scales"][0]["offset"] == 2048 and s0["scales"][0]["nbytes"] == sum(primes[:8]) * 6
+    assert s1["scales"][0]["offset"] == 2048 + sum(primes[:8]) * 6 and s1["scales"][0]["nbytes"] == sum(primes[8:]) * 6
+
+
+def test_shard_engram_helios_proto_contract_and_wave2b_patches(tmp_path):
+    """Verify --shard-engram protobuf roundtrip, Patch 04 overlap, and Patch 05 batched 1-AR."""
+    import inspect
+    from ignition.preparation import runtime_core_pb2 as pb
+    from hyperflare_recipes.recipes.hy4_flash import engram, moe
+
+    # 1. Patch 04: Full-TP2 allows ConcurrentSharedExpert overlap when _fuse_shared_reduce=True.
+    moe_src = inspect.getsource(moe.PreparedLatentMoE.__init__)
+    assert "and (runtime is None or self._fuse_shared_reduce)" in moe_src
+
+    # 2. Patch 05: Sharded Engram batches 5x [M, 3072] into 1x [5*M, 3072] AllReduce when within max_ar_bytes.
+    engram_src = inspect.getsource(engram.PreparedEngram)
+    assert "kv_reduction_batched" in engram_src and "batched_rows = tokens * (HC_MULT + 1)" in engram_src
+
+    # 3. Protobuf roundtrip of partitioned EngramTableShard matching helios/src/runtime_core/engram.rs.
+    primes = tuple(101 + 2 * i for i in range(ENGRAM_HEADS))
+    offsets = engram._head_offsets(primes)
+    spec = engram.LayerHashSpec(
+        layer=1, rows=sum(primes), primes=primes, offsets=offsets, multipliers=(3, 5, 7),
+        encoding="NVFP4_E4M3_GLOBAL", row_bytes=48, scale_bytes=6, scale_block=16, global_scale=1.25,
+    )
+    w_file = tmp_path / "engram_w.bin"
+    s_file = tmp_path / "engram_s.bin"
+    w_file.write_bytes(b"\x00" * (spec.rows * 48))
+    s_file.write_bytes(b"\x00" * (spec.rows * 6))
+    t0 = engram.Tables(
+        specs=(spec,), token_map=(0, 1, 2), pad_token_id=0, compressed_vocabulary=3,
+        sources={1: (engram.FileSource(w_file, 0, spec.rows * 48), engram.FileSource(s_file, 0, spec.rows * 6))},
+        inputs={}, mailboxes={}, sequence=None, timings=None, head_range=(0, 8), world_size=2,
+    )
+    meta = t0.export_metadata()
+    tbl = meta["tables"][0]
+    proto_msg = pb.Engram(
+        token_map=meta["token_map"],
+        pad_token_id=meta["pad_token_id"],
+        compressed_vocabulary=meta["compressed_vocabulary"],
+        tables=[
+            pb.EngramTable(
+                layer=tbl["layer"],
+                rows=tbl["rows"],
+                embedding_width=tbl["embedding_width"],
+                scale_block=tbl["scale_block"],
+                encoding=pb.EngramTable.NVFP4_E4M3_GLOBAL,
+                global_scale=tbl["global_scale"],
+                weight_buffer=tbl["weight_buffer"],
+                scale_buffer=tbl["scale_buffer"],
+                hash_buffer=tbl["hash_buffer"],
+                ready_event=tbl["ready_event"],
+                request_buffer=tbl["request_buffer"],
+                hash=pb.EngramHash(
+                    method=pb.EngramHash.XOR_MODULO,
+                    orders=tbl["hash"]["orders"],
+                    multipliers=tbl["hash"]["multipliers"],
+                    primes=tbl["hash"]["primes"],
+                    offsets=tbl["hash"]["offsets"],
+                ),
+                shards=[
+                    pb.EngramTableShard(
+                        rank=sh["rank"],
+                        first_row=sh["first_row"],
+                        rows=sh["rows"],
+                        weights=pb.Span(offset=sh["weights"][0]["offset"], nbytes=sh["weights"][0]["nbytes"]),
+                        scales=pb.Span(offset=sh["scales"][0]["offset"], nbytes=sh["scales"][0]["nbytes"]),
+                    )
+                    for sh in tbl["shards"]
+                ],
+            )
+        ],
+    )
+    roundtripped = pb.Engram()
+    roundtripped.ParseFromString(proto_msg.SerializeToString())
+    rt_tbl = roundtripped.tables[0]
+    assert not rt_tbl.HasField("weights") and not rt_tbl.HasField("scales")
+    assert len(rt_tbl.shards) == 2
+    assert rt_tbl.shards[0].rank == 0 and rt_tbl.shards[0].first_row == 0
+    assert rt_tbl.shards[1].rank == 1 and rt_tbl.shards[1].first_row == rt_tbl.shards[0].rows
+    assert rt_tbl.shards[0].rows + rt_tbl.shards[1].rows == rt_tbl.rows
+
+
+def test_online_mxfp8_default_scope_protects_dsa_o_proj_and_phase3_export_cli(tmp_path):
+    """Verify Pair 2 Exp 1 KL gate (12x DSA o_proj BF16 under default --online-mxfp8) + Phase 3 CLI flags."""
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from hyperflare_recipes.recipes import recipes, resolve
+    from hyperflare_recipes.recipes.hy4_flash.weights import Hy4WeightLoader
+
+    # 1. Default --online-mxfp8 protects 12x DSA o_proj in exact BF16; explicit scope='all' enables it.
+    loader_default = object.__new__(Hy4WeightLoader)
+    loader_default.online_mxfp8 = True
+    loader_default.online_mxfp8_scope = "target-dense"
+    assert loader_default._quantize_target_dense is True
+    assert loader_default._quantize_dsa_o_proj is False
+
+    loader_all = object.__new__(Hy4WeightLoader)
+    loader_all.online_mxfp8 = True
+    loader_all.online_mxfp8_scope = "all"
+    assert loader_all._quantize_target_dense is True
+    assert loader_all._quantize_dsa_o_proj is True
+
+    # 2. Full Phase 3 export CLI parses cleanly at both --max-concurrency 16 and 32.
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    model = resolve("hy4-flash-nvfp4")
+    for conc in ("16", "32"):
+        args = parse_args(
+            [
+                "export", "hy4-flash-nvfp4",
+                "--gpus", "0,1",
+                "--max-concurrency", conc,
+                "--prefill-chunk-size", "4096",
+                "--image-concurrency", "4",
+                "--mtp-draft-tokens", "7",
+                "--speculative-token-capacity", "64",
+                "--lm-head-quantization", "mxfp8",
+                "--online-mxfp8",
+                "--swa-kv-quantization", "mxfp8",
+                "--expert-scale-compression", "csf",
+                "--shard-draft",
+                "--draft-body-quantization", "mxfp8",
+                "--draft-head-quantization", "nvfp4",
+                "--shard-engram",
+                "--host-embedding",
+            ],
+            recipes=recipes(),
+        )
+        params = preparation.resolve_parameters(model, args, configuration)
+        assert params.max_concurrency == int(conc)
+        assert params.online_mxfp8.enabled is True
+        assert params.online_mxfp8.effective_scope == "target-dense"
+        assert params.lm_head_quantization.lm_head_quantization == "mxfp8"
+        assert params.swa_kv_quantization.swa_kv_quantization == "mxfp8"
+        assert params.expert_scale_compression.encoding == "csf"
+        assert params.shard_draft is True
+        assert params.draft_quantization.draft_body_quantization == "mxfp8"
+        assert params.draft_quantization.draft_head_quantization == "nvfp4"
+        assert params.shard_engram is True
+        assert params.host_embedding is True
+        cfg = PreparationConfig(parameters=params, devices=(0, 0), hosts=("10.10.0.1", "10.10.0.2"))
+        assert cfg.speculative_widths == (1, 2, 3, 4, 5, 6, 8)
+        assert cfg.roce_ring is False and cfg.roce_chain is False

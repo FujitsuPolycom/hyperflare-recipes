@@ -703,6 +703,7 @@ class Tables:
     readiness_runtime: object = None
     staged_dir: _StagedEngramDirectory | None = None
     head_range: tuple[int, int] = (0, ENGRAM_HEADS)
+    world_size: int = 1
 
     @property
     def local_heads(self) -> int:
@@ -755,7 +756,8 @@ class Tables:
                     _StagedEngramDirectory | None,
                 ] | None = None,
                 token_map_info: tuple[tuple[int, ...], int, int] | None = None,
-                head_range: tuple[int, int] = (0, ENGRAM_HEADS)) -> Tables:
+                head_range: tuple[int, int] = (0, ENGRAM_HEADS),
+                world_size: int = 1) -> Tables:
         if engram_quantization not in (None, "nvfp4", "fp8"):
             raise ValueError(
                 f"Hy4-flash engram_quantization must be None, 'nvfp4', or 'fp8', got {engram_quantization!r}"
@@ -825,6 +827,7 @@ class Tables:
                 timings=timings,
                 staged_dir=staged,
                 head_range=(h0, h1),
+                world_size=int(world_size),
             )
         except BaseException:
             if staged is not None:
@@ -888,57 +891,84 @@ class Tables:
         }
 
     def export_metadata(self) -> dict:
-        """Runtime-core protobuf metadata describing the 4 FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL Engram tables."""
+        """Runtime-core protobuf metadata describing the 4 FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL Engram tables.
+
+        When Engram is head-sharded across TP ranks (``head_range != (0, ENGRAM_HEADS)``), emits
+        Helios-native per-rank ``shards`` covering all ``world_size`` ranks in order while keeping
+        the full 16-head table ``rows`` and ``hash`` geometry required by ``helios/src/runtime_core/engram.rs``.
+        """
         if self.staged_dir is not None:
             self.staged_dir.retain_for_export()
-        h0, h1 = self.head_range
+        sharded = self.head_range != (0, ENGRAM_HEADS)
+        if sharded and (self.world_size < 2 or ENGRAM_HEADS % self.world_size != 0):
+            raise ValueError(
+                f"sharded Engram export requires world_size >= 2 dividing {ENGRAM_HEADS}, got {self.world_size}"
+            )
         tables = []
         orders = [order for order in range(2, ENGRAM_MAX_NGRAM + 1) for _ in range(ENGRAM_HEADS_PER_NGRAM)]
+        heads_per_rank = ENGRAM_HEADS // self.world_size if sharded else ENGRAM_HEADS
         for spec in self.specs:
             w_src, s_src = self.sources[spec.layer]
-            row_base, local_rows = self._head_row_slice(spec)
-            entry = dict(
-                layer=spec.layer,
-                rows=local_rows,
-                embedding_width=ENGRAM_HEAD_DIM,
-                scale_block=spec.scale_block,
-                encoding=spec.encoding,
-                weight_buffer=f"engram_{spec.layer}_weights",
-                scale_buffer=f"engram_{spec.layer}_scales",
-                hash_buffer=f"engram_{spec.layer}_hashes",
-                ready_event=f"engram_{spec.layer}_ready",
-                request_buffer=f"engram_{spec.layer}_requests",
-                weights=[
-                    dict(
-                        path=str(w_src.path),
-                        offset=w_src.offset + row_base * spec.row_bytes,
-                        nbytes=local_rows * spec.row_bytes,
+            entry = {
+                "layer": spec.layer,
+                "rows": spec.rows,
+                "embedding_width": ENGRAM_HEAD_DIM,
+                "scale_block": spec.scale_block,
+                "encoding": spec.encoding,
+                "weight_buffer": f"engram_{spec.layer}_weights",
+                "scale_buffer": f"engram_{spec.layer}_scales",
+                "hash_buffer": f"engram_{spec.layer}_hashes",
+                "ready_event": f"engram_{spec.layer}_ready",
+                "request_buffer": f"engram_{spec.layer}_requests",
+                "hash": {
+                    "method": "XOR_MODULO",
+                    "orders": orders,
+                    "multipliers": list(spec.multipliers),
+                    "primes": list(spec.primes),
+                    "offsets": list(spec.offsets),
+                },
+            }
+            if sharded:
+                shards = []
+                for rank_idx in range(self.world_size):
+                    r_h0 = rank_idx * heads_per_rank
+                    r_h1 = r_h0 + heads_per_rank
+                    first_row = int(spec.offsets[r_h0])
+                    shard_rows = int(sum(spec.primes[r_h0:r_h1]))
+                    shards.append(
+                        {
+                            "rank": rank_idx,
+                            "first_row": first_row,
+                            "rows": shard_rows,
+                            "weights": [
+                                {
+                                    "path": str(w_src.path),
+                                    "offset": w_src.offset + first_row * spec.row_bytes,
+                                    "nbytes": shard_rows * spec.row_bytes,
+                                }
+                            ],
+                            "scales": [
+                                {
+                                    "path": str(s_src.path),
+                                    "offset": s_src.offset + first_row * spec.scale_bytes,
+                                    "nbytes": shard_rows * spec.scale_bytes,
+                                }
+                            ],
+                        }
                     )
-                ],
-                scales=[
-                    dict(
-                        path=str(s_src.path),
-                        offset=s_src.offset + row_base * spec.scale_bytes,
-                        nbytes=local_rows * spec.scale_bytes,
-                    )
-                ],
-                hash=dict(
-                    method="XOR_MODULO",
-                    orders=orders[h0:h1],
-                    multipliers=list(spec.multipliers),
-                    primes=list(spec.primes[h0:h1]),
-                    offsets=[int(o - row_base) for o in spec.offsets[h0:h1]],
-                ),
-            )
+                entry["shards"] = shards
+            else:
+                entry["weights"] = [{"path": str(w_src.path), "offset": w_src.offset, "nbytes": w_src.nbytes}]
+                entry["scales"] = [{"path": str(s_src.path), "offset": s_src.offset, "nbytes": s_src.nbytes}]
             if spec.global_scale is not None:
                 entry["global_scale"] = spec.global_scale
             tables.append(entry)
-        return dict(
-            token_map=list(self.token_map),
-            pad_token_id=self.pad_token_id,
-            compressed_vocabulary=self.compressed_vocabulary,
-            tables=tables,
-        )
+        return {
+            "token_map": list(self.token_map),
+            "pad_token_id": self.pad_token_id,
+            "compressed_vocabulary": self.compressed_vocabulary,
+            "tables": tables,
+        }
 
 
 class PreparedTableRequests:
@@ -1307,6 +1337,29 @@ class PreparedEngram:
                 workspace=workspace,
                 activation_mode=dense_mode,
             ).functional(session=session)
+        batched_rows = tokens * (HC_MULT + 1)
+        max_ar_bytes = max(
+            int(getattr(runtime, "max_size", 0) or 0),
+            int(getattr(runtime, "pipe_bytes", 0) or 0),
+        ) if runtime is not None else 0
+        can_batch_kv_ar = (
+            self.sharded
+            and runtime is not None
+            and self.kv_proj is not None
+            and (max_ar_bytes == 0 or batched_rows * HIDDEN_SIZE * 2 <= max_ar_bytes)
+        )
+        self.kv_reduction_batched = (
+            PreparedAllReduce(
+                scratch.kv_proj.view(batched_rows, HIDDEN_SIZE),
+                torch.empty((batched_rows, HIDDEN_SIZE), dtype=scratch.kv_proj.dtype, device=scratch.kv_proj.device),
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.kv_reduce_batched",
+            ).functional(session=session)
+            if can_batch_kv_ar
+            else None
+        )
         self.kv_reductions = (
             tuple(
                 PreparedAllReduce(
@@ -1319,7 +1372,7 @@ class PreparedEngram:
                 ).functional(session=session)
                 for idx in range(HC_MULT + 1)
             )
-            if (self.sharded and runtime is not None)
+            if (self.sharded and runtime is not None and self.kv_reduction_batched is None)
             else None
         )
         self.norm_keys = persistent_copy(
@@ -1365,12 +1418,20 @@ class PreparedEngram:
                                  self.fp4_lut, self.global_scale or 1.0)
 
         if self.kv_proj is not None:
-            kv = self.kv_proj(flat_emb).view(tokens, HC_MULT + 1, HIDDEN_SIZE)
-            if self.kv_reductions is not None:
+            kv_flat = self.kv_proj(flat_emb)
+            if self.kv_reduction_batched is not None:
+                kv = self.kv_reduction_batched(kv_flat.view(tokens * (HC_MULT + 1), HIDDEN_SIZE)).view(
+                    tokens, HC_MULT + 1, HIDDEN_SIZE
+                )
+                keys_raw = kv[:, :HC_MULT, :]
+                val_raw = kv[:, HC_MULT, :]
+            elif self.kv_reductions is not None:
+                kv = kv_flat.view(tokens, HC_MULT + 1, HIDDEN_SIZE)
                 reduced = [self.kv_reductions[i](kv[:, i, :].contiguous()) for i in range(HC_MULT + 1)]
                 keys_raw = torch.stack(reduced[:HC_MULT], dim=1)
                 val_raw = reduced[HC_MULT]
             else:
+                kv = kv_flat.view(tokens, HC_MULT + 1, HIDDEN_SIZE)
                 keys_raw = kv[:, :HC_MULT, :]
                 val_raw = kv[:, HC_MULT, :]
         else:

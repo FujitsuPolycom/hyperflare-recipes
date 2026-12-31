@@ -131,7 +131,7 @@ def test_recipe_layout_bytes_match_declared_rank_costs(tmp_path):
     assert RECIPE.costs(1, RECIPE.speculation).page_bytes == _PAGE_BYTES
     assert RECIPE.parameters.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
     assert RECIPE.parameters.online_mxfp8.enabled is False
-    assert RECIPE.parameters.online_mxfp8.default_scope == "draft-head"
+    assert RECIPE.parameters.online_mxfp8.default_scope == "target-dense"
     assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "target-dense", "draft", "draft-head")
     assert resolve("hy4-flash-nvfp4").recipe is RECIPE
     assert resolve("hy4-flash-nvfp4").checkpoint.repository == "timbuksu/Hy4-flash-NVFP4-FLARE-src"
@@ -168,13 +168,13 @@ def test_online_mxfp8_cli_modes_are_all_reachable(tmp_path):
     assert plain.online_mxfp8.enabled is False
     default_on = _resolve(["--online-mxfp8"])
     assert default_on.online_mxfp8.enabled is True
-    assert default_on.online_mxfp8.effective_scope == "draft-head"
-    for scope in ("all", "draft", "draft-head"):
+    assert default_on.online_mxfp8.effective_scope == "target-dense"
+    for scope in ("all", "target-dense", "draft", "draft-head"):
         scoped = _resolve(["--online-mxfp8", "--online-mxfp8-scope", scope])
         assert scoped.online_mxfp8.enabled is True
         assert scoped.online_mxfp8.effective_scope == scope
     with pytest.raises(UsageError, match="requires --online-mxfp8"):
-        _resolve(["--online-mxfp8-scope", "draft-head"])
+        _resolve(["--online-mxfp8-scope", "target-dense"])
 
 
 def test_draft_head_quantization_config_validation():

@@ -180,7 +180,7 @@ class PreparedLatentMoE:
         autotune_overlap = session_autotune_enabled(session) and runtime is None
         overlap_eligible = (
             not self._shared_encoded
-            and runtime is None
+            and (runtime is None or self._fuse_shared_reduce)
             and isinstance(workspace, ScratchArena)
             and workspace.overlap
             and (

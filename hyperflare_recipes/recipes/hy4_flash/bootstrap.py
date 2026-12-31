@@ -473,6 +473,7 @@ def prepare_rank(
             preloaded_sources=preloaded_engram,
             token_map_info=token_map_info,
             head_range=engram_head_range,
+            world_size=world_size,
         )
     except BaseException:
         if preloaded_engram is not None and preloaded_engram[2] is not None:
@@ -1108,7 +1109,10 @@ def _prepare_rank_after_tables(
         "expert_scale_compression": config.expert_scale_compression,
         "mapped_host_bytes": weights.embedding.nbytes if weights.host_embedding else 0,
         "host_embedding": config.host_embedding,
-        "offloaded_bytes": sum(src.nbytes for pair in tables.sources.values() for src in pair),
+        "offloaded_bytes": sum(
+            tables._head_row_slice(spec)[1] * (spec.row_bytes + spec.scale_bytes)
+            for spec in tables.specs
+        ),
         "continuation_bytes": pool.backing.nbytes,
         "state_rows": state_rows,
         "state_row_bytes": layout.row_bytes,
