@@ -355,3 +355,49 @@ def gemma4_image_spec(snapshot) -> ImageProcessorSpec:
         default_preprocessor="processor_config.json",
         extract=_extract,
     )
+
+
+def _extract_hy4_flash(image, model):
+    if "resample" in image and (type(image["resample"]) is not int or image["resample"] not in (1, 3)):
+        raise ValueError("unsupported row-newline resample kernel")
+    vision = model["vision_config"]
+    return {
+        "min_pixels": image.get("min_pixels"),
+        "max_pixels": image.get("max_pixels"),
+        "patch_size": 16,
+        "merge_size": 2,
+        "position_side": vision["max_image_size"] // 16,
+        "image_token_id": model.get("image_token_id"),
+        "newline_token_id": model.get("image_newline_token_id"),
+        "video_token_id": model.get("video_token_id"),
+    }
+
+
+HY4_FLASH_IMAGE_SPEC = ImageProcessorSpec(
+    profile="row_newline",
+    label="row-newline",
+    processor_fields={"processor_class": "HYV4FlashProcessor"},
+    image_processor_key="image_processor",
+    image_processor_fields={
+        "image_processor_type": "HYV4VLImageProcessor",
+        "patch_size": 16,
+        "temporal_patch_size": 1,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "rescale_factor": 1 / 255,
+        "do_resize": True,
+        "do_rescale": True,
+        "do_normalize": True,
+        "do_convert_rgb": True,
+    },
+    model_fields={"model_type": "hy_v4_flash"},
+    vision_fields={
+        "patch_size": 16,
+        "spatial_merge_size": 2,
+        "num_channels": 3,
+        "max_image_size": 2048,
+    },
+    default_preprocessor="processor_config.json",
+    extract=_extract_hy4_flash,
+)

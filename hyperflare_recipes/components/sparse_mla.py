@@ -4,12 +4,14 @@
 
 """Prepared paged latent-cache writes and sparse attention with shared scratch."""
 
+from functools import partial
 import math
 
 import torch
 from b12x.attention import sparse_mla
 from b12x.preparation import PreparedCall, plan_from_handle
 
+from hyperflare_recipes.fixtures import sparse_mla as sparse_mla_fixtures
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
 
@@ -254,7 +256,31 @@ class PreparedSparseMLA:
             return PreparedCall(run=lambda: state.run(runtime, **run_kwargs),
                                 owners=prime_owners(workspace, storage, runtime))
 
-        declare(session, (self.plan.request(name=name, prepare_call=prepare),))
+        benchmark_inputs = sparse_mla_fixtures.input_factory(
+            query,
+            selected,
+            cache_lengths,
+            selected_lengths,
+            caps=caps,
+            attention_sink=attention_sink,
+            extra_selected=extra_selected,
+            extra_selected_lengths=extra_selected_lengths,
+            session=session,
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=prepare,
+                    benchmark_call=partial(
+                        sparse_mla_fixtures.benchmark_call,
+                        inputs=benchmark_inputs,
+                        workspace=workspace,
+                    ),
+                ),
+            ),
+        )
 
         def finalize():
             if self.output is None:

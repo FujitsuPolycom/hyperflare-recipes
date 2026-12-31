@@ -22,6 +22,7 @@ class AttentionBenchmarkInputs:
     seed_k: torch.Tensor
     seed_v: torch.Tensor
     cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor | None = None
     out: torch.Tensor | None = None
 
     @property
@@ -102,7 +103,16 @@ def attention_benchmark_inputs(arguments, *, reuse_disposable=False):
     if (count - 1) * maximum < query.shape[0]:
         raise ValueError("attention benchmark segments cannot hold the prepared query rows")
     lengths = (torch.arange(count, device=query.device, dtype=torch.int32) * maximum).clamp_max(query.shape[0])
-    return AttentionBenchmarkInputs(**result, cu_seqlens_q=lengths, out=private_out)
+    cu_k = arguments.get("cu_seqlens_k")
+    lengths_k = None
+    if cu_k is not None:
+        key = arguments["k"]
+        count_k = cu_k.numel()
+        max_k = arguments["max_seqlen_k"]
+        if (count_k - 1) * max_k < key.shape[0]:
+            raise ValueError("attention benchmark KV segments cannot hold the prepared KV rows")
+        lengths_k = (torch.arange(count_k, device=query.device, dtype=torch.int32) * max_k).clamp_max(key.shape[0])
+    return AttentionBenchmarkInputs(**result, cu_seqlens_q=lengths, cu_seqlens_k=lengths_k, out=private_out)
 
 
 def input_factory(arguments, *, storage=None, session=None):
@@ -118,6 +128,8 @@ def benchmark_call(state, *, arguments, inputs, workspace):
     inputs = inputs()
     arguments = {**arguments, **{key: getattr(inputs, key)
                                   for key in ("q", "k", "v", "cu_seqlens_q")}}
+    if inputs.cu_seqlens_k is not None:
+        arguments["cu_seqlens_k"] = inputs.cu_seqlens_k
     if inputs.out is not None:
         arguments["out"] = inputs.out
     scratch = planned_scratch(state.scratch_plan.scratch_specs(), workspace)

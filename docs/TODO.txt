@@ -1688,3 +1688,23 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Qualify Hy4-flash and Hy4.1-flash (`hy4_flash`) at final branch tip on SM120
+    (96 GiB Blackwell) after the companion `NVIDIA/hyperflare-inference` core
+    changes (generalized Engram widths/3-gram hashing, `HyArgumentTags`,
+    `RowNewline`) merge to `main`: export multimodal and `--language-model-only`
+    cores at checkpoint precision and with `--online-mxfp8` (`draft-head`,
+    `draft`, and `all`), verify DFly2.0 (`slot0` + `hidden_correction`) and
+    DFly2.1 (`fuse012` + `sample_from_anchor` + `logit_correction` +
+    `slot_scale`) CUDA parity and live speculative acceptance under `flare run`,
+    measure exact per-mode `device_bytes`, `draft_bytes`, and
+    `scale_compressed_device_bytes` for `recipe.py`, verify `PreparedRingCommit`,
+    DFly2/2.1 logical-index resolution across prefix-cache restore/preemption,
+    and multimodal prompt logprobs and image-to-text Engram boundaries, run
+    geometry tests with Heliopause built with the `qualification` feature, and
+    update `test_real_checkpoint_multistream_layers_b1_vs_b2_b4_b8_cuda` to
+    separate per-layer MoE/router parity from multi-layer upstream tie-flip
+    sensitivity.
+
+[ ] Obtain a maintainer decision on hosting the Hy4-flash / Hy4.1-flash NVFP4
+    checkpoints under an organization namespace instead of `timbuksu/`.

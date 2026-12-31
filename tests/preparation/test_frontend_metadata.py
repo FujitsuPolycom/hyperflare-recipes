@@ -18,6 +18,7 @@ from hyperflare_recipes.components.image_specs import (
     DEEPSEEK41_IMAGE_SPEC,
     DEEPSEEK4_IMAGE_SPEC,
     GLM53_IMAGE_SPEC,
+    HY4_FLASH_IMAGE_SPEC,
     INKLING2_IMAGE_SPEC,
     MIMO_V2_IMAGE_SPEC,
     QWEN38_DENSE_IMAGE_SPEC,
@@ -37,12 +38,13 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     nemotron_parse = recipe.name == "nemotron_parse"
     ovis_ocr3 = recipe.name == "ovis_ocr3"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse", "hy4_flash") else
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
-        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else 1., top_p=top_p,
+        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else .9 if recipe.name == "hy4_flash" else 1., top_p=top_p,
         top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
+
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.1 if nemotron_parse else 1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,
@@ -326,6 +328,64 @@ def test_padded_grid_image_profile_validates_processor_and_vision_configs(model_
     assert index.frontend.image.WhichOneof("profile") == "padded_grid"
 
 
+@pytest.mark.parametrize("resample", [None, 1, 3])
+def test_hy4_flash_image_spec_validates_checkpoint_structure(resample):
+    processor = {
+        "processor_class": "HYV4FlashProcessor",
+        "image_processor": {
+            "image_processor_type": "HYV4VLImageProcessor",
+            "patch_size": 16,
+            "temporal_patch_size": 1,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "rescale_factor": 1 / 255,
+            "do_resize": True,
+            "do_rescale": True,
+            "do_normalize": True,
+            "do_convert_rgb": True,
+            "min_pixels": 4096,
+            "max_pixels": 4_194_304,
+        },
+    }
+    if resample is not None:
+        processor["image_processor"]["resample"] = resample
+    model = {
+        "model_type": "hy_v4_flash",
+        "image_token_id": 120120,
+        "image_newline_token_id": 120121,
+        "video_token_id": 120124,
+        "vision_config": {
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "num_channels": 3,
+            "max_image_size": 2048,
+        },
+    }
+    settings = image_settings(processor, model, HY4_FLASH_IMAGE_SPEC)
+    assert settings == {
+        "row_newline": {
+            "min_pixels": 4096,
+            "max_pixels": 4_194_304,
+            "patch_size": 16,
+            "merge_size": 2,
+            "position_side": 128,
+            "image_token_id": 120120,
+            "newline_token_id": 120121,
+            "video_token_id": 120124,
+        }
+    }
+    for bad_resample in (0, 2, 4, True, "bicubic"):
+        bad = {**processor, "image_processor": {**processor["image_processor"], "resample": bad_resample}}
+        with pytest.raises(ValueError, match="resample"):
+            image_settings(bad, model, HY4_FLASH_IMAGE_SPEC)
+    source = server()
+    source["frontend"]["image"] = settings
+    index = ModelIndex(version=4, ranks=[BundleIndex()])
+    serving(index, source)
+    assert index.frontend.image.WhichOneof("profile") == "row_newline"
+
+
 def server():
     return dict(model_id="fixture", served_names=["fixture-alias"], reserve_bytes=1 << 30,
         queue_capacity=16, frontend_workers=4, max_body_bytes=32 << 20,
@@ -421,8 +481,15 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
     if not (snapshot / "tokenizer_config.json").exists():
         pytest.skip("checkpoint structural metadata is not cached")
     specs = {"qwen38": QWEN38_IMAGE_SPEC, "mimo_v2": MIMO_V2_IMAGE_SPEC,
-             "deepseek4": DEEPSEEK4_IMAGE_SPEC, "deepseek41": DEEPSEEK41_IMAGE_SPEC}
-    preprocessor = Path("hyperflare_recipes/recipes/deepseek4/assets/preprocessor_config.json") if recipe.name == "deepseek4" else None
+             "deepseek4": DEEPSEEK4_IMAGE_SPEC, "deepseek41": DEEPSEEK41_IMAGE_SPEC,
+             "hy4_flash": HY4_FLASH_IMAGE_SPEC}
+    preprocessor = (
+        Path("hyperflare_recipes/recipes/deepseek4/assets/preprocessor_config.json")
+        if recipe.name == "deepseek4"
+        else snapshot / "processor_config.json"
+        if recipe.name == "hy4_flash"
+        else None
+    )
     token_source = snapshot / "generation_config.json"
     if not token_source.exists():
         token_source = snapshot / "config.json"

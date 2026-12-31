@@ -532,6 +532,7 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (4, 2048, 64) if model.recipe.name == "muse_glimmer" else
         (4, 4096, 32) if model.recipe.name == "muse_spark" else
         (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
+        (8, 4096, 48) if model.recipe.name == "hy4_flash" else
         (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
         (8, 4096, 64) if model.recipe.name in ("ergo_parallax", "mistral5") else
         (64, 4096, 128) if model.recipe.name == "nemotron_parse" else
@@ -666,6 +667,46 @@ def test_kimi_online_mxfp8_recipe_default_reaches_cli_plan_and_metadata(tmp_path
     assert values["image_concurrency"].uint_value == 4 and not values["language_model_only"].bool_value
     assert values["prefill_chunk"].uint_value == 4096
     assert ("speculation.has_draft" in values) is drafting
+
+
+@pytest.mark.parametrize(
+    "flags,expected_enabled,expected_scope",
+    [
+        ([], False, "all"),
+        (["--online-mxfp8"], True, "draft-head"),
+        (["--online-mxfp8", "--online-mxfp8-scope", "draft-head"], True, "draft-head"),
+        (["--online-mxfp8", "--online-mxfp8-scope", "draft"], True, "draft"),
+        (["--online-mxfp8", "--online-mxfp8-scope", "all"], True, "all"),
+    ],
+)
+def test_hy4_flash_online_mxfp8_cli_modes_reach_plan_and_manifest(
+    tmp_path, monkeypatch, flags, expected_enabled, expected_scope
+):
+    from types import SimpleNamespace
+    from google.protobuf import json_format
+    from ignition.cli.config import Configuration
+    from ignition.preparation import rebuild_manifest, runtime_core_pb2 as proto
+
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
+    path = tmp_path / "flare.toml"
+    path.write_text("")
+    configuration = Configuration.load(path)
+    model = resolve("hy4-flash-nvfp4")
+    args = parse_args(["export", "hy4-flash-nvfp4", "--gpus", "0", *flags], recipes=recipes())
+    devices = (replace(gpu(0, 95), total_bytes=128 * GIB, free_bytes=127 * GIB),)
+    params = preparation.resolve_parameters(model, args, configuration)
+    plan = preparation.derive(configuration, model, preparation.Host(devices, None), gpus=args.gpus, parameters=params)
+
+    assert plan.parameters.online_mxfp8.enabled is expected_enabled
+    assert plan.parameters.online_mxfp8.effective_scope == expected_scope
+    assert plan.to_dict()["online_mxfp8"] is expected_enabled
+    assert plan.to_dict()["online_mxfp8_scope"] == expected_scope
+    manifest = rebuild_manifest.from_plan(SimpleNamespace(directory=None), plan, compiled_forwards=True)
+    encoded = proto.PreparationManifest()
+    json_format.ParseDict(manifest, encoded)
+    values = {p.key: p.value for p in encoded.parameters}
+    assert values["online_mxfp8"].bool_value is expected_enabled
+    assert values["online_mxfp8_scope"].string_value == expected_scope
 
 
 def test_online_mxfp8_scope_requires_conversion():
