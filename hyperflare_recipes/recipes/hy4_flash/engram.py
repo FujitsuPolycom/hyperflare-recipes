@@ -603,8 +603,13 @@ def resolve_engram_table_sources(
                     if gs_name not in manifest.tensors:
                         raise ValueError(f"{gs_name} missing for NVFP4_E4M3_GLOBAL Engram table")
                     gs_meta = manifest.tensors[gs_name]
-                    with safe_open(str(manifest.snapshot / gs_meta.shard), framework="pt", device="cpu") as h:
-                        gs_t = h.get_tensor(gs_name)
+                    from ignition.preparation.checkpoint_source import read_small_tensor, source_for
+
+                    if source_for(manifest.snapshot) is not None:
+                        gs_t = read_small_tensor(manifest, gs_name, limit=4096)
+                    else:
+                        with safe_open(str(manifest.snapshot / gs_meta.shard), framework="pt", device="cpu") as h:
+                            gs_t = h.get_tensor(gs_name)
                     if gs_t.dtype != torch.float32 or gs_t.numel() != 1:
                         raise ValueError(
                             f"{gs_name}: expected FP32 scalar, got {gs_t.dtype} {tuple(gs_t.shape)}"
@@ -726,8 +731,13 @@ class Tables:
         first_layer = config.engram_layers[0]
         lt_name = f"model.layers.{first_layer}.engram_layer.lookup_table"
         lt_meta = manifest.tensors[lt_name]
-        with safe_open(str(manifest.snapshot / lt_meta.shard), framework="pt", device="cpu") as h:
-            lookup = h.get_tensor(lt_name).to(torch.int64).tolist()
+        from ignition.preparation.checkpoint_source import read_small_tensor, source_for
+
+        if source_for(manifest.snapshot) is not None:
+            lookup = read_small_tensor(manifest, lt_name, limit=4 << 20).to(torch.int64).tolist()
+        else:
+            with safe_open(str(manifest.snapshot / lt_meta.shard), framework="pt", device="cpu") as h:
+                lookup = h.get_tensor(lt_name).to(torch.int64).tolist()
         if len(lookup) > VOCABULARY:
             raise ValueError(f"{lt_name}: lookup_table length {len(lookup)} exceeds vocabulary {VOCABULARY}")
         token_map, compressed_vocab = _build_token_map(lookup, pad_id)
@@ -836,15 +846,28 @@ class Tables:
     def events(self) -> dict[str, int]:
         return {f"engram_{layer}_ready": inp.ready.cuda_event for layer, inp in self.inputs.items()}
 
+    def _head_row_slice(self, spec: LayerHashSpec) -> tuple[int, int]:
+        h0, h1 = self.head_range
+        row_base = int(spec.offsets[h0])
+        local_rows = int(sum(spec.primes[h0:h1]))
+        return row_base, local_rows
+
     def resident_catalog(self) -> dict:
         """Native catalog for host-RAM/disk delivery without core export."""
-        return {
-            "vocabulary": len(self.token_map),
-            "tables": [
+        tables = []
+        for spec in self.specs:
+            row_base, local_rows = self._head_row_slice(spec)
+            tables.append(
                 {
                     "planes": [
                         {
-                            "segments": [{"path": str(source.path), "offset": source.offset, "nbytes": source.nbytes}],
+                            "segments": [
+                                {
+                                    "path": str(source.path),
+                                    "offset": source.offset + row_base * row_bytes,
+                                    "nbytes": local_rows * row_bytes,
+                                }
+                            ],
                             "row_bytes": row_bytes,
                         }
                         for source, row_bytes in zip(
@@ -858,21 +881,25 @@ class Tables:
                     "event": f"engram_{spec.layer}_ready",
                     "request": f"engram_{spec.layer}_requests",
                 }
-                for spec in self.specs
-            ],
+            )
+        return {
+            "vocabulary": len(self.token_map),
+            "tables": tables,
         }
 
     def export_metadata(self) -> dict:
         """Runtime-core protobuf metadata describing the 4 FP8_E4M3_E8M0 or NVFP4_E4M3_GLOBAL Engram tables."""
         if self.staged_dir is not None:
             self.staged_dir.retain_for_export()
+        h0, h1 = self.head_range
         tables = []
         orders = [order for order in range(2, ENGRAM_MAX_NGRAM + 1) for _ in range(ENGRAM_HEADS_PER_NGRAM)]
         for spec in self.specs:
             w_src, s_src = self.sources[spec.layer]
+            row_base, local_rows = self._head_row_slice(spec)
             entry = dict(
                 layer=spec.layer,
-                rows=spec.rows,
+                rows=local_rows,
                 embedding_width=ENGRAM_HEAD_DIM,
                 scale_block=spec.scale_block,
                 encoding=spec.encoding,
@@ -881,14 +908,26 @@ class Tables:
                 hash_buffer=f"engram_{spec.layer}_hashes",
                 ready_event=f"engram_{spec.layer}_ready",
                 request_buffer=f"engram_{spec.layer}_requests",
-                weights=[dict(path=str(w_src.path), offset=w_src.offset, nbytes=w_src.nbytes)],
-                scales=[dict(path=str(s_src.path), offset=s_src.offset, nbytes=s_src.nbytes)],
+                weights=[
+                    dict(
+                        path=str(w_src.path),
+                        offset=w_src.offset + row_base * spec.row_bytes,
+                        nbytes=local_rows * spec.row_bytes,
+                    )
+                ],
+                scales=[
+                    dict(
+                        path=str(s_src.path),
+                        offset=s_src.offset + row_base * spec.scale_bytes,
+                        nbytes=local_rows * spec.scale_bytes,
+                    )
+                ],
                 hash=dict(
                     method="XOR_MODULO",
-                    orders=orders,
+                    orders=orders[h0:h1],
                     multipliers=list(spec.multipliers),
-                    primes=list(spec.primes),
-                    offsets=list(spec.offsets),
+                    primes=list(spec.primes[h0:h1]),
+                    offsets=[int(o - row_base) for o in spec.offsets[h0:h1]],
                 ),
             )
             if spec.global_scale is not None:
@@ -982,7 +1021,7 @@ class PreparedTableRequests:
             h3 = torch.bitwise_xor(h2, mixed[:, 2])  # order-3 trigram
             ids2 = (h2[:, None] % primes[None, :8]) + offsets[None, :8]
             ids3 = (h3[:, None] % primes[None, 8:]) + offsets[None, 8:]
-            all_ids = torch.cat((ids2, ids3), dim=-1)[:, h0:h1]  # [T, local_heads]
+            all_ids = torch.cat((ids2, ids3), dim=-1)[:, h0:h1] - offsets[h0]  # [T, local_heads]
             all_ids = torch.where(active_engram[:, None], all_ids, -1)
             hashes_buf.copy_(all_ids)
             publish_requests(hashes_buf, mailbox, self.sequence)

@@ -480,12 +480,11 @@ def prepare_rank(
         raise
     coordinator = collective = vocabulary_runtime = draft_vocabulary_runtime = result_runtime = None
     if world_size > 1:
-        from ignition.preparation.collectives import CollectivePreparation
+        from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
         from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
         from hyperflare_recipes.components.collectives import (
             create_all_gather_runtime,
             create_all_reduce_runtime,
-            create_roce_runtime,
         )
 
         coordinator = CollectivePreparation(group)

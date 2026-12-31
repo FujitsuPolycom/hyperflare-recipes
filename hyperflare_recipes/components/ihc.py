@@ -341,7 +341,7 @@ def _dispatch_mix_splitk(streams, fn, part, sq, splits, *, warmup=False):
     mixes = fn.shape[0]
     bk = min(1024, triton.next_power_of_2(4 * d))
     args = (streams, fn, part, sq, d, mixes, IHC_MIX_PART_COLS, splits, bk)
-    grid = (tokens, splits)
+    grid = (tokens, splits, 1)
     compiled = warmup_triton(_ihc_mix_splitk_kernel, args, grid, num_warps=4, enable_fp_fusion=False)
     if warmup:
         compiled._init_handles()
