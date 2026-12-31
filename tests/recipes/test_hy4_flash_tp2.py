@@ -886,3 +886,41 @@ def test_wave3_prefill_chunk_size_8192_and_4096_cli_and_planner(tmp_path):
         slices = tuple((s, min(chunk, s + INDEXER_QUERY_ROWS)) for s in range(0, chunk, INDEXER_QUERY_ROWS))
         assert len(slices) == chunk // INDEXER_QUERY_ROWS
         assert all(e - s == INDEXER_QUERY_ROWS for s, e in slices)
+
+
+def test_wave3_patch09_c4_pending_pool_commit_fused_wired():
+    """Verify Patch 09 fused C4 pool+M-RoPE+FP8 write and pending commit ops + Cody-Waite sincos parity."""
+    from hyperflare_recipes.recipes.hy4_flash import indexer
+
+    # 1. Custom ops and Triton kernels are registered and wired.
+    assert callable(indexer._c4_pool_rope_write_fp8_op)
+    assert callable(indexer._c4_commit_pending_op)
+    assert hasattr(torch.ops.flare, "hy4_c4_pool_rope_write_fp8")
+    assert hasattr(torch.ops.flare, "hy4_c4_commit_pending")
+
+    # 2. Verify Patch 09's 3-term Cody-Waite quadrant reduction (GPU FMA semantics) + minimax sincos.
+    inv_freq = 1.0 / (10_000_000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64.0))
+    pos = torch.tensor([0, 1, 3, 127, 4095, 65535, 262143, 1048575], dtype=torch.float32)
+    ang = pos[:, None] * inv_freq[None, :]
+    k_f = torch.floor(ang * 0.6366197723675814 + 0.5)
+    # Emulate exact IEEE-754 FP32 FMA (fma.rn.f32) used by Triton/ptxas for ang - k_f * c_i.
+    def _fma_f32(a: torch.Tensor, b: torch.Tensor, c: float) -> torch.Tensor:
+        c_f32 = float(torch.tensor(c, dtype=torch.float32).item())
+        return (a.double() + b.double() * c_f32).to(torch.float32)
+
+    r = _fma_f32(ang, -k_f, 1.5707962512969971)
+    r = _fma_f32(r, -k_f, 7.549789415861596e-08)
+    r = _fma_f32(r, -k_f, 5.390302529957765e-15)
+    r2 = r * r
+    sin_r = r + r * r2 * (
+        -0.1666666716337204
+        + r2 * (0.008333331067115068 + r2 * (-0.00019840901950374246 + r2 * 2.752556207764428e-06))
+    )
+    cos_r = 1.0 + r2 * (
+        -0.5 + r2 * (0.0416666679084301 + r2 * (-0.0013888889225199819 + r2 * 2.4801587642286904e-05))
+    )
+    quad = k_f.to(torch.int32) & 3
+    c_val = torch.where(quad == 0, cos_r, torch.where(quad == 1, -sin_r, torch.where(quad == 2, -cos_r, sin_r)))
+    s_val = torch.where(quad == 0, sin_r, torch.where(quad == 1, cos_r, torch.where(quad == 2, -sin_r, -cos_r)))
+    assert float((c_val - torch.cos(ang)).abs().max().item()) < 2e-6
+    assert float((s_val - torch.sin(ang)).abs().max().item()) < 2e-6
