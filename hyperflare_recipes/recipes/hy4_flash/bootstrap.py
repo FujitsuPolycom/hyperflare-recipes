@@ -64,7 +64,7 @@ from .config import ModelConfig, VOCABULARY
 from .contract import FEATURES, PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .dfly import PreparedDFlySpeculativeRound
-from .engram import Tables
+from .engram import Tables, resolve_engram_table_sources
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from .recipe import Hy4FlashParameters, RECIPE
 from .vision import PreparedVision, VisionInputs, VisionScratch
@@ -192,6 +192,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.swa_kv_quantization.swa_kv_quantization
 
     @property
+    def engram_quantization(self) -> str | None:
+        return self.parameters.engram_quantization.engram_quantization
+
+    @property
     def expert_prefill_terms(self) -> int:
         return self.parameters.expert_prefill.expert_prefill_terms
 
@@ -216,6 +220,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Hy4-flash lm_head quantization must be omitted or 'bf12'")
         if self.swa_kv_quantization not in (None, "mxfp8"):
             raise ValueError("Hy4-flash SWA kv_b quantization must be omitted or 'mxfp8'")
+        if self.engram_quantization not in (None, "nvfp4", "fp8"):
+            raise ValueError("Hy4-flash Engram quantization must be omitted, 'nvfp4', or 'fp8'")
         if self.expert_prefill_terms not in (1, 2):
             raise ValueError("Hy4-flash expert prefill terms must be 1 or 2")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -230,15 +236,15 @@ class PreparationConfig(BasePreparationConfig):
             not self.dfly or max(self.speculative_widths, default=1) <= 1
         ):
             raise ValueError("--draft-body-quantization requires enabled learned speculation with positive draft depth")
-        if self.online_mxfp8_scope not in ("all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
-        if self.parameters.online_mxfp8.scope not in (None, "all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if self.online_mxfp8_scope not in ("all", "target-dense", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'")
+        if self.parameters.online_mxfp8.scope not in (None, "all", "target-dense", "draft", "draft-head"):
+            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'")
         if self.parameters.online_mxfp8.scope not in (None, "all") and not self.online_mxfp8:
             raise ValueError("--online-mxfp8-scope requires --online-mxfp8")
         if self.lm_head_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope in ("all", "draft-head"):
             raise ValueError("--lm-head-quantization bf12 conflicts with --online-mxfp8-scope " + self.online_mxfp8_scope)
-        if self.draft_body_quantization == "bf12" and self.online_mxfp8:
+        if self.draft_body_quantization == "bf12" and self.online_mxfp8 and self.online_mxfp8_scope != "target-dense":
             raise ValueError("--draft-body-quantization bf12 conflicts with --online-mxfp8")
         if len(self.devices) != 1 or any(type(d) is not int or d < 0 for d in self.devices):
             raise ValueError("Hy4-flash preparation requires a single CUDA device (TP=1)")
@@ -321,64 +327,133 @@ def prepare_rank(
             preprocessor=metadata_path / "processor_config.json",
         )
 
-    with transient_storage_context(core_storage):
-        weights = ModelWeights.load(
-            manifest,
-            device,
-            shard=shard,
-            progress=progress,
-            dfly=config.dfly,
-            vision=not config.language_model_only,
-            expert_scale_compression=config.expert_scale_compression,
-            lm_head_quantization=config.lm_head_quantization,
-            swa_kv_quantization=config.swa_kv_quantization,
-            expert_prefill_terms=config.expert_prefill_terms,
-            draft_head_quantization=config.draft_head_quantization,
-            draft_body_quantization=config.draft_body_quantization,
-            online_mxfp8=config.online_mxfp8,
-            online_mxfp8_scope=config.online_mxfp8_scope,
-        )
-        from ignition.preparation.host_memory import release_page_cache
-
-        release_page_cache(manifest.shard_paths)
+    # Resolve (and stream-quantize, if BF16) host Engram tables before loading GPU weights so
+    # unified-memory GPUs (such as 128 GiB GB10) retain full free RAM during table streaming.
+    token_map_info = Tables.load_token_map(manifest, model_config)
+    preloaded_engram = None
+    try:
+        with phase(progress, "Prepare Engram tables") as stage:
+            preloaded_engram = resolve_engram_table_sources(
+                manifest,
+                model_config,
+                compressed_vocab=token_map_info[2],
+                seed=int(model_config.text["engram_seed"]),
+                device=device,
+                engram_quantization=config.engram_quantization,
+                staging_dir=config.kernel_cache,
+                stage=stage,
+            )
+            engram_gib = sum(src.nbytes for pair in preloaded_engram[1].values() for src in pair) / (1 << 30)
+            enc_label = "/".join(sorted({spec.encoding for spec in preloaded_engram[0]}))
+            stage.update(f"{engram_gib:.2f} GiB across {len(preloaded_engram[0])} {enc_label} tables")
         release_unused()
         torch.cuda.empty_cache()
+        with transient_storage_context(core_storage):
+            weights = ModelWeights.load(
+                manifest,
+                device,
+                shard=shard,
+                progress=progress,
+                dfly=config.dfly,
+                vision=not config.language_model_only,
+                expert_scale_compression=config.expert_scale_compression,
+                lm_head_quantization=config.lm_head_quantization,
+                swa_kv_quantization=config.swa_kv_quantization,
+                expert_prefill_terms=config.expert_prefill_terms,
+                draft_head_quantization=config.draft_head_quantization,
+                draft_body_quantization=config.draft_body_quantization,
+                online_mxfp8=config.online_mxfp8,
+                online_mxfp8_scope=config.online_mxfp8_scope,
+            )
+            from ignition.preparation.host_memory import release_page_cache
 
-    if (
-        config.dfly
-        and weights.config.draft is not None
-        and weights.config.draft.logit_correction_num_slots is not None
-        and max(config.speculative_widths, default=1) - 1 > weights.config.draft.logit_correction_num_slots
-    ):
-        raise ValueError(
-            f"Prepared draft depth ({max(config.speculative_widths) - 1}) exceeds checkpoint "
-            f"dfly_logit_correction_num_slots ({weights.config.draft.logit_correction_num_slots})"
+            release_page_cache(manifest.shard_paths)
+            release_unused()
+            torch.cuda.empty_cache()
+
+        if (
+            config.dfly
+            and weights.config.draft is not None
+            and weights.config.draft.logit_correction_num_slots is not None
+            and max(config.speculative_widths, default=1) - 1 > weights.config.draft.logit_correction_num_slots
+        ):
+            raise ValueError(
+                f"Prepared draft depth ({max(config.speculative_widths) - 1}) exceeds checkpoint "
+                f"dfly_logit_correction_num_slots ({weights.config.draft.logit_correction_num_slots})"
+            )
+
+        if progress is not None:
+            progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB")
+
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        max_tokens = max(config.prefill_chunk_size, config.decode_tokens)
+        host_alloc = (
+            core_storage.host_allocate
+            if core_storage is not None
+            else _pinned_host_allocator(device)
         )
+        grammar_readiness = grammar_delivery_enabled(shard=shard)
+        tables = Tables.prepare(
+            manifest,
+            weights.config,
+            tokens=max_tokens,
+            device=device,
+            sequence=sequence,
+            frame=frame,
+            host_allocator=host_alloc,
+            progress=progress,
+            extra_readiness_intervals=int(grammar_readiness),
+            engram_quantization=config.engram_quantization,
+            staging_dir=config.kernel_cache,
+            preloaded_sources=preloaded_engram,
+            token_map_info=token_map_info,
+        )
+    except BaseException:
+        if preloaded_engram is not None and preloaded_engram[2] is not None:
+            preloaded_engram[2].close()
+        raise
+    try:
+        return _prepare_rank_after_tables(
+            snapshot=snapshot,
+            metadata_path=metadata_path,
+            manifest=manifest,
+            template=template,
+            frontend=frontend,
+            config=config,
+            shard=shard,
+            device=device,
+            weights=weights,
+            tables=tables,
+            sequence=sequence,
+            frame=frame,
+            grammar_readiness=grammar_readiness,
+            progress=progress,
+            core_storage=core_storage,
+        )
+    except BaseException:
+        tables.close()
+        raise
 
-    if progress is not None:
-        progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB")
 
-    sequence = torch.zeros(1, dtype=torch.int64, device=device)
-    frame = torch.zeros(1, dtype=torch.int32, device=device)
-    max_tokens = max(config.prefill_chunk_size, config.decode_tokens)
-    host_alloc = (
-        core_storage.host_allocate
-        if core_storage is not None
-        else _pinned_host_allocator(device)
-    )
-    grammar_readiness = grammar_delivery_enabled(shard=shard)
-    tables = Tables.prepare(
-        manifest,
-        weights.config,
-        tokens=max_tokens,
-        device=device,
-        sequence=sequence,
-        frame=frame,
-        host_allocator=host_alloc,
-        progress=progress,
-        extra_readiness_intervals=int(grammar_readiness),
-    )
-
+def _prepare_rank_after_tables(
+    *,
+    snapshot: Path,
+    metadata_path: Path,
+    manifest,
+    template: dict,
+    frontend: dict,
+    config: PreparationConfig,
+    shard: TensorParallelShard,
+    device: torch.device,
+    weights: ModelWeights,
+    tables: Tables,
+    sequence: torch.Tensor,
+    frame: torch.Tensor,
+    grammar_readiness: bool,
+    progress,
+    core_storage,
+) -> PreparedModel:
     with phase(progress, "Allocate model state"):
         dfly_active = config.dfly and weights.draft is not None
         layout = continuation_layout(weights.config, dfly=dfly_active)
@@ -449,6 +524,8 @@ def prepare_rank(
             identity_payload["lm_head_quantization"] = config.lm_head_quantization
         if config.swa_kv_quantization is not None:
             identity_payload["swa_kv_quantization"] = config.swa_kv_quantization
+        if config.engram_quantization is not None or tables.staged_dir is not None:
+            identity_payload["engram_encodings"] = [spec.encoding for spec in tables.specs]
         if config.draft_body_quantization is not None:
             identity_payload["draft_body_quantization"] = config.draft_body_quantization
         if config.online_mxfp8:
@@ -930,7 +1007,7 @@ def prepare_rank(
             vision_prefill,
             feature_pool,
         ),
-        close_resources=tuple(c for c in (scoring, grammar_delivery) if c is not None),
+        close_resources=tuple(c for c in (scoring, grammar_delivery, tables) if c is not None),
     )
 
 

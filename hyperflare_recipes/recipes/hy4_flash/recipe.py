@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
@@ -64,6 +65,224 @@ def _mxfp8_swa_kv_b_weight_savings(layers: int = 30, rows: int = 64 * (192 + 256
     bf16_bytes = rows * cols * 2
     mxfp8_bytes = rows * cols + 2 * (rows * (cols // 32))
     return max(0, layers * (bf16_bytes - mxfp8_bytes))
+
+
+def _mxfp8_linear_savings(bf16_bytes: int) -> int:
+    """Resident VRAM saved by converting BF16 linear weights (2 B/elem) to MXFP8 (1 + 1/32 B/elem)."""
+    if bf16_bytes <= 0:
+        return 0
+    return (bf16_bytes * 31) // 64
+
+
+def _bf12_linear_savings(bf16_bytes: int) -> int:
+    """Resident VRAM saved by packing BF16 linear weights into bit-exact BF12 + CSR (~24% reduction)."""
+    if bf16_bytes <= 0:
+        return 0
+    return (bf16_bytes * 24) // 100
+
+
+@dataclass(frozen=True)
+class Hy4FlashCheckpoint(Checkpoint):
+    """Hy4-flash checkpoint metadata tracking GPU dense BF16 bytes separately from host Engram tables."""
+
+    bf16_target_dense_bytes: int = 0
+    bf16_draft_dense_bytes: int = 0
+
+
+def _bytes_per_element(algo: str | None) -> float:
+    if algo == "NVFP4" or algo == "W4A16_NVFP4":
+        return 0.5 + 1.0 / 16.0
+    if algo == "MXFP8":
+        return 1.0 + 1.0 / 32.0
+    if algo == "MXFP4":
+        return 0.5 + 1.0 / 32.0
+    if algo in ("FP8", "FP8_PB_WO"):
+        return 1.0
+    return 2.0
+
+
+def _estimate_checkpoint_gpu_bytes(raw: dict) -> tuple[int, int, int, int, int]:
+    """Compute GPU weight footprint directly from Hy4-flash config and quantization metadata.
+
+    Returns ``(device_bytes, csf_device_bytes, draft_bytes, bf16_target_dense_bytes, bf16_draft_dense_bytes)``.
+    Host-backed Engram embedding tables are excluded because they never reside on the GPU.
+    """
+    from .config import (
+        HC_MULT,
+        HIDDEN_SIZE,
+        KV_LORA_RANK,
+        Q_LORA_RANK,
+        QK_NOPE_HEAD_DIM,
+        QK_ROPE_HEAD_DIM,
+        SPARSE_HEADS,
+        SWA_HEADS,
+        V_HEAD_DIM,
+        VOCABULARY,
+        resolve_hy4_quantization,
+    )
+
+    quant_map = resolve_hy4_quantization(raw) or {}
+    text = raw.get("text_config", raw)
+    num_layers = int(text.get("num_hidden_layers", 42))
+    layer_types = text.get("layer_types") or ()
+    mlp_types = text.get("mlp_layer_types")
+    engram_layers = {int(x) - 1 for x in (text.get("engram_layer_ids") or ())}
+    n_experts = int(text.get("n_routed_experts", 512))
+    lat_dim = int(text.get("routed_expert_hidden_size", 1536))
+    moe_inter = int(text.get("moe_intermediate_size", 1536))
+    dense_inter = int(text.get("intermediate_size", 13824))
+
+    def _algo(prefix: str) -> str | None:
+        entry = quant_map.get(prefix)
+        return entry.get("quant_algo") if isinstance(entry, dict) else None
+
+    target_bytes = 0.0
+    bf16_target_dense = 0
+    routed_nvfp4_layers = 0
+
+    # Embeddings, lm_head, and small scalar/norm/router/indexer/HC weights (~0.27 GB).
+    target_bytes += VOCABULARY * HIDDEN_SIZE * _bytes_per_element(_algo("model.embed_tokens"))
+    target_bytes += VOCABULARY * HIDDEN_SIZE * _bytes_per_element(_algo("lm_head"))
+    target_bytes += 270_000_000
+
+    for i in range(num_layers):
+        p = f"model.layers.{i}"
+        is_idx = i < len(layer_types) and layer_types[i] in ("indexed_attention", "deepseek_sparse_attention")
+        heads = SPARSE_HEADS if is_idx else SWA_HEADS
+        q_dim = heads * (QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM)
+        v_dim = heads * V_HEAD_DIM
+        kv_b_rows = heads * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
+
+        # kv_b_proj is governed by --swa-kv-quantization rather than --online-mxfp8.
+        target_bytes += kv_b_rows * KV_LORA_RANK * _bytes_per_element(_algo(f"{p}.self_attn.kv_b_proj"))
+
+        opt_linears = [
+            (f"{p}.self_attn.q_a_proj", Q_LORA_RANK, HIDDEN_SIZE),
+            (f"{p}.self_attn.kv_a_proj_with_mqa", KV_LORA_RANK + QK_ROPE_HEAD_DIM, HIDDEN_SIZE),
+            (f"{p}.self_attn.q_b_proj", q_dim, Q_LORA_RANK),
+            (f"{p}.self_attn.linear_gate", v_dim, HIDDEN_SIZE),
+            (f"{p}.self_attn.o_proj", HIDDEN_SIZE, v_dim),
+        ]
+        is_sparse_mlp = (i > 0) if mlp_types is None else (i < len(mlp_types) and mlp_types[i] == "sparse")
+        if not is_sparse_mlp:
+            opt_linears.extend(
+                [
+                    (f"{p}.mlp.gate_proj", dense_inter, HIDDEN_SIZE),
+                    (f"{p}.mlp.up_proj", dense_inter, HIDDEN_SIZE),
+                    (f"{p}.mlp.down_proj", HIDDEN_SIZE, dense_inter),
+                ]
+            )
+        else:
+            opt_linears.extend(
+                [
+                    (f"{p}.mlp.routed_expert_down_proj", lat_dim, HIDDEN_SIZE),
+                    (f"{p}.mlp.routed_expert_up_proj", HIDDEN_SIZE, lat_dim),
+                    (f"{p}.mlp.shared_experts.gate_proj", moe_inter, HIDDEN_SIZE),
+                    (f"{p}.mlp.shared_experts.up_proj", moe_inter, HIDDEN_SIZE),
+                    (f"{p}.mlp.shared_experts.down_proj", HIDDEN_SIZE, moe_inter),
+                ]
+            )
+            exp_algo = _algo(f"{p}.mlp.experts.up_proj")
+            target_bytes += 3 * n_experts * moe_inter * lat_dim * _bytes_per_element(exp_algo)
+            if exp_algo in ("NVFP4", "W4A16_NVFP4"):
+                routed_nvfp4_layers += 1
+
+        if i in engram_layers:
+            for hc in range(HC_MULT):
+                opt_linears.append((f"{p}.engram_layer.key_projs.{hc}", HIDDEN_SIZE, 1536))
+            opt_linears.append((f"{p}.engram_layer.value_proj", HIDDEN_SIZE, 1536))
+
+        for name, rows, cols in opt_linears:
+            algo = _algo(name)
+            elems = rows * cols
+            target_bytes += elems * _bytes_per_element(algo)
+            if algo is None:
+                bf16_target_dense += elems * 2
+
+    # Draft DFly2 / DFly2.1 GPU weights.
+    draft_bytes_f = 0.0
+    bf16_draft_dense = 0
+    dfly_layers = raw.get("dfly_num_hidden_layers")
+    if isinstance(dfly_layers, int) and dfly_layers > 0:
+        dfly_inter = int(raw.get("dfly_intermediate_size") or 9216)
+        q_dim = SPARSE_HEADS * (QK_NOPE_HEAD_DIM + QK_ROPE_HEAD_DIM)
+        v_dim = SPARSE_HEADS * V_HEAD_DIM
+        kv_b_rows = SPARSE_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
+        draft_opt: list[tuple[str, int, int]] = [
+            ("model.dfly_layers.mtp_fusion.eh_proj", HIDDEN_SIZE, 2 * HIDDEN_SIZE),
+        ]
+        for i in range(dfly_layers):
+            dp = f"model.dfly_layers.{i}"
+            draft_bytes_f += kv_b_rows * KV_LORA_RANK * _bytes_per_element(_algo(f"{dp}.self_attn.kv_b_proj"))
+            draft_opt.extend(
+                [
+                    (f"{dp}.self_attn.q_a_proj", Q_LORA_RANK, HIDDEN_SIZE),
+                    (f"{dp}.self_attn.kv_a_proj_with_mqa", KV_LORA_RANK + QK_ROPE_HEAD_DIM, HIDDEN_SIZE),
+                    (f"{dp}.self_attn.q_b_proj", q_dim, Q_LORA_RANK),
+                    (f"{dp}.self_attn.linear_gate", v_dim, HIDDEN_SIZE),
+                    (f"{dp}.self_attn.o_proj", HIDDEN_SIZE, v_dim),
+                    (f"{dp}.mlp.gate_proj", dfly_inter, HIDDEN_SIZE),
+                    (f"{dp}.mlp.up_proj", dfly_inter, HIDDEN_SIZE),
+                    (f"{dp}.mlp.down_proj", HIDDEN_SIZE, dfly_inter),
+                ]
+            )
+        if raw.get("dfly_enable_logit_correction", False):
+            lc_inter = int(raw.get("dfly_logit_correction_intermediate_size") or HIDDEN_SIZE)
+            lc_rank = int(raw.get("dfly_logit_correction_rank") or 128)
+            draft_opt.extend(
+                [
+                    ("model.dfly_layers.logit_correction.gate_proj", lc_inter, 2 * HIDDEN_SIZE),
+                    ("model.dfly_layers.logit_correction.up_proj", lc_inter, 2 * HIDDEN_SIZE),
+                    ("model.dfly_layers.logit_correction.down_proj", lc_rank, lc_inter),
+                    ("model.dfly_layers.logit_correction.out_proj", VOCABULARY, lc_rank),
+                ]
+            )
+        elif raw.get("dfly_enable_hidden_correction", True):
+            hc_inter = int(raw.get("dfly_hidden_correction_intermediate_size") or HIDDEN_SIZE)
+            draft_opt.extend(
+                [
+                    ("model.dfly_layers.hidden_correction.gate_proj", hc_inter, 2 * HIDDEN_SIZE),
+                    ("model.dfly_layers.hidden_correction.up_proj", hc_inter, 2 * HIDDEN_SIZE),
+                    ("model.dfly_layers.hidden_correction.down_proj", HIDDEN_SIZE, hc_inter),
+                ]
+            )
+        for name, rows, cols in draft_opt:
+            algo = _algo(name)
+            elems = rows * cols
+            draft_bytes_f += elems * _bytes_per_element(algo)
+            if algo is None:
+                bf16_draft_dense += elems * 2
+
+    # Vision weights are accounted separately via RankCosts.vision_bytes when vision is enabled.
+    device_bytes = int(round(target_bytes + draft_bytes_f))
+    csf_savings = int(round(5_340_000_000 * (routed_nvfp4_layers / 41.0))) if routed_nvfp4_layers else 0
+    csf_device_bytes = max(0, device_bytes - csf_savings)
+    draft_bytes = int(round(draft_bytes_f)) if draft_bytes_f > 0 else 0
+    return device_bytes, csf_device_bytes, draft_bytes, bf16_target_dense, bf16_draft_dense
+
+
+def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Derive accurate GPU weight placement for custom Hy4-flash checkpoints without scaling by Engram size."""
+    config_path = Path(metadata) / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    if raw.get("model_type") != "hy_v4_flash":
+        return None
+    device_bytes, csf_device_bytes, draft_bytes, bf16_target_dense, bf16_draft_dense = (
+        _estimate_checkpoint_gpu_bytes(raw)
+    )
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        device_bytes=device_bytes,
+        draft_bytes=draft_bytes,
+        scale_compressed_device_bytes={"csf": csf_device_bytes} if csf_device_bytes < device_bytes else {},
+    )
+    return Hy4FlashCheckpoint(
+        **base_fields,
+        bf16_target_dense_bytes=bf16_target_dense,
+        bf16_draft_dense_bytes=bf16_draft_dense,
+    )
 
 
 @dataclass(frozen=True)
@@ -136,8 +355,27 @@ class LMHeadQuantizationParameters(ParameterGroup):
             if online is not None and online.enabled and online.effective_scope in ("all", "draft-head"):
                 raise UsageError(
                     "--lm-head-quantization bf12 cannot be combined with --online-mxfp8-scope "
-                    f"{online.effective_scope!r}; use --online-mxfp8-scope draft or omit --online-mxfp8"
+                    f"{online.effective_scope!r}; use --online-mxfp8-scope target-dense/draft or omit --online-mxfp8"
                 )
+
+
+@dataclass(frozen=True)
+class EngramQuantizationParameters(ParameterGroup):
+    """Optional online quantization format when preparing checkpoints with BF16 Engram tables."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    engram_quantization: str | None = param(
+        None,
+        flag="--engram-quantization",
+        choices=("nvfp4", "fp8"),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision (nvfp4 for BF16 tables)",
+        help="target encoding when stream-quantizing BF16 host Engram tables during preparation"
+        " ('nvfp4' = 33.2 GiB NVFP4_E4M3_GLOBAL, 'fp8' = 61.1 GiB FP8_E4M3_E8M0);"
+        " pre-quantized checkpoints preserve checkpoint precision",
+        status_label=lambda v: f"engram {v}" if v else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -150,11 +388,12 @@ class Hy4FlashParameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         enabled=False,
         default_scope="draft-head",
-        supported_scopes=("all", "draft", "draft-head"),
+        supported_scopes=("all", "target-dense", "draft", "draft-head"),
         inherit_dflash2_draft_body=False,
     )
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     swa_kv_quantization: SwaKvQuantizationParameters = SwaKvQuantizationParameters()
+    engram_quantization: EngramQuantizationParameters = EngramQuantizationParameters()
     expert_prefill: ExpertPrefillParameters = ExpertPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
@@ -169,19 +408,37 @@ class Hy4FlashParameters(RecipeParameters):
         if body_q == "bf12":
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--draft-body-quantization bf12 requires SM120 or SM121 GPUs")
-            if self.online_mxfp8.enabled:
+            if self.online_mxfp8.enabled and self.online_mxfp8.effective_scope != "target-dense":
                 raise UsageError(
-                    "--draft-body-quantization bf12 cannot be combined with --online-mxfp8 "
-                    "(which quantizes draft dense projections to MXFP8)"
+                    "--draft-body-quantization bf12 cannot be combined with --online-mxfp8-scope "
+                    f"{self.online_mxfp8.effective_scope!r} (use --online-mxfp8-scope target-dense or omit --online-mxfp8)"
                 )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        ckpt = context.checkpoint
+        bf16_target = int(getattr(ckpt, "bf16_target_dense_bytes", 0) or 0)
+        bf16_draft = int(getattr(ckpt, "bf16_draft_dense_bytes", 0) or 0)
+        if self.online_mxfp8.enabled:
+            scope = self.online_mxfp8.effective_scope
+            if scope in ("all", "target-dense"):
+                weights_bytes -= _mxfp8_linear_savings(bf16_target)
+            if scope in ("all", "draft", "draft-head") and self.speculation is not None:
+                weights_bytes -= _mxfp8_linear_savings(bf16_draft)
+            if scope in ("all", "draft-head"):
+                weights_bytes -= _mxfp8_linear_savings(120832 * 3072 * 2)
+        body_q = self.draft_quantization.draft_body_quantization
+        if body_q == "mxfp8" and self.speculation is not None and not (
+            self.online_mxfp8.enabled and self.online_mxfp8.effective_scope in ("all", "draft", "draft-head")
+        ):
+            weights_bytes -= _mxfp8_linear_savings(bf16_draft)
+        elif body_q == "bf12" and self.speculation is not None:
+            weights_bytes -= _bf12_linear_savings(bf16_draft)
         if self.lm_head_quantization.lm_head_quantization == "bf12":
             weights_bytes -= _bf12_lm_head_weight_savings()
         if self.swa_kv_quantization.swa_kv_quantization == "mxfp8":
             weights_bytes -= _mxfp8_swa_kv_b_weight_savings()
-        return weights_bytes
+        return max(0, weights_bytes)
 
 
 def prepare(
@@ -229,7 +486,7 @@ RECIPE = Recipe(
     # (https://huggingface.co/tencent/Hy4-flash#quickstart: temperature=0.9, top_p=1.0).
     sampling_defaults=SamplingDefaults(temperature=0.9, top_p=1.0, top_k=-1),
     checkpoints=(
-        Checkpoint(
+        Hy4FlashCheckpoint(
             alias="hy4-flash-nvfp4",
             repository="timbuksu/Hy4-flash-NVFP4-FLARE-src",
             revision="f3c5387d03d13b54d5eb1aa9efc09af0da60b0d5",
@@ -241,8 +498,11 @@ RECIPE = Recipe(
             device_bytes=95_640_000_000,
             draft_bytes=1_950_000_000,
             scale_compressed_device_bytes={"csf": 90_300_000_000},
+            bf16_target_dense_bytes=1_790_640_128,
+            bf16_draft_dense_bytes=1_650_000_000,
         ),
     ),
+    inspect_replacement=_inspect_replacement,
     context=1048576,
     page_tokens=256,
     parameters=Hy4FlashParameters(

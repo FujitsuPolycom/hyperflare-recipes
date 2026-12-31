@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Direct checkpoint weight loading for ModelOpt MIXED_PRECISION Hy4-flash."""
+"""Direct checkpoint weight loading for ModelOpt MIXED_PRECISION and NVFP4 Hy4-flash checkpoints."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import cached_property
+import json
+import math
 
 import torch
 
@@ -31,6 +34,7 @@ from .config import (
     SWA_HEADS,
     V_HEAD_DIM,
     VOCABULARY,
+    resolve_hy4_quantization,
 )
 
 
@@ -153,15 +157,20 @@ class ModelWeights:
             raise ValueError("Hy4-flash draft head quantization must be None, 'nvfp4', or 'mxfp8'")
         if draft_body_quantization not in (None, "bf12", "mxfp8"):
             raise ValueError("Hy4-flash draft body quantization must be None, 'bf12', or 'mxfp8'")
-        if online_mxfp8_scope not in ("all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if online_mxfp8_scope not in ("all", "target-dense", "draft", "draft-head"):
+            raise ValueError(
+                "Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'"
+            )
         if lm_head_quantization == "bf12" and online_mxfp8 and online_mxfp8_scope in ("all", "draft-head"):
             raise ValueError(
                 "Hy4-flash lm_head_quantization='bf12' conflicts with online_mxfp8_scope="
                 f"{online_mxfp8_scope!r}"
             )
-        if draft_body_quantization == "bf12" and online_mxfp8:
-            raise ValueError("Hy4-flash draft_body_quantization='bf12' conflicts with online_mxfp8")
+        if draft_body_quantization == "bf12" and online_mxfp8 and online_mxfp8_scope != "target-dense":
+            raise ValueError(
+                "Hy4-flash draft_body_quantization='bf12' conflicts with online_mxfp8_scope="
+                f"{online_mxfp8_scope!r}"
+            )
         config = ModelConfig.load(manifest.metadata_path, manifest=manifest)
         if dfly:
             if config.draft is None or not any(k.startswith("model.dfly_layers.") for k in manifest.tensors):
@@ -243,7 +252,7 @@ class ModelWeights:
 
 
 class Hy4WeightLoader(DirectWeightLoader):
-    """Stream ModelOpt MIXED_PRECISION Hy4-flash weights directly into GPU memory."""
+    """Stream ModelOpt MIXED_PRECISION and NVFP4 Hy4-flash weights directly into GPU memory."""
 
     def __init__(
         self,
@@ -272,8 +281,10 @@ class Hy4WeightLoader(DirectWeightLoader):
             raise ValueError("Hy4-flash expert prefill terms must be None, 1, or 2")
         if draft_body_quantization not in (None, "bf12", "mxfp8"):
             raise ValueError("Hy4-flash draft body quantization must be None, 'bf12', or 'mxfp8'")
-        if online_mxfp8_scope not in ("all", "draft", "draft-head"):
-            raise ValueError("Hy4-flash online MXFP8 scope must be 'all', 'draft', or 'draft-head'")
+        if online_mxfp8_scope not in ("all", "target-dense", "draft", "draft-head"):
+            raise ValueError(
+                "Hy4-flash online MXFP8 scope must be 'all', 'target-dense', 'draft', or 'draft-head'"
+            )
         self.config = config
         self.shard = shard
         self.dfly = dfly
@@ -285,7 +296,40 @@ class Hy4WeightLoader(DirectWeightLoader):
         self.online_mxfp8 = bool(online_mxfp8)
         self.online_mxfp8_scope = online_mxfp8_scope
         self._expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._non_plain_prefixes: frozenset[str] | None = None
         super().__init__(manifest, device, progress=progress)
+
+    @cached_property
+    def quantization(self):
+        raw = json.loads((self.manifest.metadata_path / "config.json").read_text())
+        return resolve_hy4_quantization(raw) or {}
+
+    def __exit__(self, exc_type, exc, tb):
+        self._non_plain_prefixes = None
+        return super().__exit__(exc_type, exc, tb)
+
+    def _non_plain_parent_prefixes(self) -> frozenset[str]:
+        if self._non_plain_prefixes is None:
+            allowed_suffixes = ("weight", "bias", "k_scale", "v_scale")
+            parents: set[str] = set()
+            for name in self._sources:
+                dot = name.rfind(".")
+                if dot > 0 and name[dot + 1 :] not in allowed_suffixes:
+                    parents.add(name[:dot])
+            self._non_plain_prefixes = frozenset(parents)
+        return self._non_plain_prefixes
+
+    def linear_format(self, prefix: str) -> str:
+        if prefix in self.quantization:
+            return super().linear_format(prefix)
+        weight = self._sources[f"{prefix}.weight"]
+        if (
+            weight.dtype not in (torch.bfloat16, torch.float32)
+            or weight.ndim != 2
+            or prefix in self._non_plain_parent_prefixes()
+        ):
+            raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
+        return str(weight.dtype).removeprefix("torch.")
 
     def _a4_prefill_enabled(self) -> bool:
         from hyperflare_recipes.components.sm103 import is_sm103
@@ -294,11 +338,13 @@ class Hy4WeightLoader(DirectWeightLoader):
 
     @property
     def _quantize_target_dense(self) -> bool:
-        return self.online_mxfp8 and self.online_mxfp8_scope == "all"
+        return self.online_mxfp8 and self.online_mxfp8_scope in ("all", "target-dense")
 
     @property
     def _quantize_draft_dense(self) -> bool:
-        return self.online_mxfp8 or self.draft_body_quantization == "mxfp8"
+        return (self.online_mxfp8 and self.online_mxfp8_scope != "target-dense") or (
+            self.draft_body_quantization == "mxfp8"
+        )
 
     @property
     def _pack_draft_bf12(self) -> bool:
@@ -605,34 +651,81 @@ class Hy4WeightLoader(DirectWeightLoader):
             "key_norm": self.load_tensor(f"{prefix}.key_norm.weight"),
         }
 
-    def _load_stacked_nvfp4_experts(self, prefix: str):
+    def _load_nvfp4_experts(self, prefix: str):
         c = self.config.text
         count = int(c["n_routed_experts"])
         lat_dim = int(c["routed_expert_hidden_size"])
         inter_dim = int(c["moe_intermediate_size"])
         limit = float(c["swiglu_limit"])
-
-        # Stacked 3D ModelOpt NVFP4 expert tensors with per-expert [512] FP32 scales.
         projections = ("up_proj", "gate_proj", "down_proj")
-        if f"{prefix}.up_proj.weight" not in self._sources:
+
+        stacked = f"{prefix}.up_proj.weight" in self._sources
+        per_expert = not stacked and f"{prefix}.0.up_proj.weight" in self._sources
+        if not stacked and not per_expert:
             raise ValueError(
-                f"{prefix}: expected stacked 3D NVFP4 checkpoint tensors "
-                f"({prefix}.{{gate,up,down}}_proj.{{weight,weight_scale,weight_scale_2,input_scale}})"
+                f"{prefix}: expected stacked 3D NVFP4 tensors "
+                f"({prefix}.{{gate,up,down}}_proj.{{weight,weight_scale,weight_scale_2,input_scale}}) "
+                f"or per-expert 2D NVFP4 tensors ({prefix}.{{0..{count - 1}}}.{{gate,up,down}}_proj.*)"
             )
+
         vectors: dict[tuple[str, str], torch.Tensor] = {}
-        for proj in projections:
-            for suffix in ("input_scale", "weight_scale_2"):
-                value = self._sources[f"{prefix}.{proj}.{suffix}"]
-                if (
-                    value.dtype != torch.float32
-                    or value.shape != (count,)
-                    or not bool((torch.isfinite(value) & (value > 0)).all())
-                ):
-                    raise ValueError(f"{prefix}.{proj}.{suffix}: expected positive finite FP32 [512] scales")
-                vectors[proj, suffix] = value
+        if stacked:
+            for proj in projections:
+                for suffix in ("input_scale", "weight_scale_2"):
+                    value = self._sources[f"{prefix}.{proj}.{suffix}"]
+                    if (
+                        value.dtype != torch.float32
+                        or value.shape != (count,)
+                        or not bool((torch.isfinite(value) & (value > 0)).all())
+                    ):
+                        raise ValueError(
+                            f"{prefix}.{proj}.{suffix}: expected positive finite FP32 [{count}] scales"
+                        )
+                    vectors[proj, suffix] = value
+        else:
+            expert_prefixes = tuple(f"{prefix}.{i}" for i in range(count))
+            for proj in projections:
+                for suffix in ("input_scale", "weight_scale_2"):
+                    vals: list[float] = []
+                    for ep in expert_prefixes:
+                        key = f"{ep}.{proj}.{suffix}"
+                        if key not in self._sources:
+                            raise ValueError(f"{key}: missing NVFP4 expert {suffix}")
+                        src = self._sources[key]
+                        if src.dtype != torch.float32 or src.numel() != 1:
+                            raise ValueError(
+                                f"{key}: expected FP32 scalar {suffix}, got {src.dtype} {tuple(src.shape)}"
+                            )
+                        val = float(src.item())
+                        if not (math.isfinite(val) and val > 0.0):
+                            raise ValueError(f"{key}: expected positive finite FP32 {suffix}, got {val!r}")
+                        vals.append(val)
+                    vectors[proj, suffix] = torch.tensor(vals, dtype=torch.float32)
+
         for suffix in ("input_scale", "weight_scale_2"):
             if not torch.equal(vectors["up_proj", suffix], vectors["gate_proj", suffix]):
                 raise ValueError(f"{prefix}: gate_proj and up_proj {suffix} must match for fused NVFP4")
+
+        scale_vectors = (
+            vectors["up_proj", "weight_scale_2"],
+            vectors["down_proj", "weight_scale_2"],
+            vectors["up_proj", "input_scale"].reciprocal(),
+            vectors["down_proj", "input_scale"].reciprocal(),
+        )
+        load_kwargs = dict(
+            hidden_size=lat_dim,
+            intermediate_size=inter_dim,
+            format="nvfp4",
+            activation_mode="a16",
+            a4_prefill=True if self._a4_prefill_enabled() else False,
+            swiglu_limit=limit,
+            swiglu_clamp_after_silu=False,
+            scale_compression=self.expert_scale_compression,
+            scale_scratch=self._scale_scratch(),
+            scale_vectors=scale_vectors,
+        )
+        if not stacked:
+            return self.load_fp4_experts(expert_prefixes, **load_kwargs)
 
         aliases = []
         expert_prefixes = tuple(f"{prefix}._e{i}" for i in range(count))
@@ -646,24 +739,7 @@ class Hy4WeightLoader(DirectWeightLoader):
                         alias = f"{ep}.{proj}.{suffix}"
                         self._sources[alias] = tensor[i]
                         aliases.append(alias)
-            return self.load_fp4_experts(
-                expert_prefixes,
-                hidden_size=lat_dim,
-                intermediate_size=inter_dim,
-                format="nvfp4",
-                activation_mode="a16",
-                a4_prefill=True if self._a4_prefill_enabled() else False,
-                swiglu_limit=limit,
-                swiglu_clamp_after_silu=False,
-                scale_compression=self.expert_scale_compression,
-                scale_scratch=self._scale_scratch(),
-                scale_vectors=(
-                    vectors["up_proj", "weight_scale_2"],
-                    vectors["down_proj", "weight_scale_2"],
-                    vectors["up_proj", "input_scale"].reciprocal(),
-                    vectors["down_proj", "input_scale"].reciprocal(),
-                ),
-            )
+            return self.load_fp4_experts(expert_prefixes, **load_kwargs)
         finally:
             for alias in aliases:
                 del self._sources[alias]
@@ -704,7 +780,7 @@ class Hy4WeightLoader(DirectWeightLoader):
                 ),
                 down_proj=self._load_opt_mxfp8(f"{p}.mlp.routed_expert_down_proj", allow=allow_dense),
                 up_proj=self._load_opt_mxfp8(f"{p}.mlp.routed_expert_up_proj", allow=allow_dense),
-                experts=self._load_stacked_nvfp4_experts(f"{p}.mlp.experts"),
+                experts=self._load_nvfp4_experts(f"{p}.mlp.experts"),
                 shared=MLPWeights(
                     self._load_opt_mxfp8_group(
                         (f"{p}.mlp.shared_experts.gate_proj", f"{p}.mlp.shared_experts.up_proj"),

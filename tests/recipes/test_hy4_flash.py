@@ -132,7 +132,7 @@ def test_recipe_layout_bytes_match_declared_rank_costs(tmp_path):
     assert RECIPE.parameters.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
     assert RECIPE.parameters.online_mxfp8.enabled is False
     assert RECIPE.parameters.online_mxfp8.default_scope == "draft-head"
-    assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft", "draft-head")
+    assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "target-dense", "draft", "draft-head")
     assert resolve("hy4-flash-nvfp4").recipe is RECIPE
     assert resolve("hy4-flash-nvfp4").checkpoint.repository == "timbuksu/Hy4-flash-NVFP4-FLARE-src"
 
@@ -1413,3 +1413,648 @@ def test_hy4_chat_template_enable_thinking_false_maps_to_no_think():
     assert tmpl.render(enable_thinking=False).strip() == "effort=no_think"
     assert tmpl.render(reasoning_effort="high", enable_thinking=False).strip() == "effort=high"
     assert tmpl.render(reasoning_effort="no_think").strip() == "effort=no_think"
+
+
+def _radixark_nvfp4_quantization_config() -> dict:
+    return {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+        "four_over_six": False,
+        "kv_cache_quant_algo": None,
+        "kv_cache_scheme": None,
+        "config_groups": {
+            "group_0": {
+                "input_activations": {"dynamic": False, "group_size": 16, "num_bits": 4, "type": "float"},
+                "targets": ["Linear"],
+                "weights": {
+                    "dynamic": False,
+                    "four_over_six": False,
+                    "group_size": 16,
+                    "num_bits": 4,
+                    "type": "float",
+                },
+            }
+        },
+        "ignore": [
+            "lm_head",
+            "vit*",
+            "visual*",
+            "model.embed_tokens",
+            "model.norm",
+            "model.hc_head*",
+            "model.dfly_layers*",
+            "model.layers.0.mlp*",
+            "model.layers.*.input_layernorm",
+            "model.layers.*.post_attention_layernorm",
+            "model.layers.*.self_attn*",
+            "model.layers.*.hc_attn_layer*",
+            "model.layers.*.hc_mlp_layer*",
+            "model.layers.*.engram_layer*",
+            "model.layers.*.mlp.gate*",
+            "model.layers.*.mlp.shared_experts*",
+            "model.layers.*.mlp.routed_expert_down_proj*",
+            "model.layers.*.mlp.routed_expert_up_proj*",
+            "model.layers.*.mlp.routed_latent_down*",
+            "model.layers.*.mlp.routed_latent_up*",
+            "model.layers.*.mlp.combine_output_norm*",
+        ],
+    }
+
+
+def test_modelopt_nvfp4_ignore_glob_config_and_replacement_sizing(tmp_path):
+    from dataclasses import replace
+    from ignition.cli import parse_args, preparation
+    from ignition.cli.config import Configuration
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.hy4_flash.config import resolve_hy4_quantization
+    from hyperflare_recipes.recipes.hy4_flash.recipe import Hy4FlashCheckpoint
+
+    raw = _synthetic_config_dict()
+    raw["dfly_enable_logit_correction"] = True
+    raw["dfly_enable_hidden_correction"] = False
+    raw["dfly_logit_correction_rank"] = 128
+    raw["dfly_logit_correction_intermediate_size"] = 3072
+    raw["dfly_logit_correction_num_slots"] = 7
+    raw["quantization_config"] = _radixark_nvfp4_quantization_config()
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    # Simulate a 227 GB checkpoint with 118 GiB BF16 host Engram tables + 93.35 GiB GPU weights.
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 227_006_332_888}, "weight_map": {}})
+    )
+
+    cfg = ModelConfig.load(tmp_path)
+    assert cfg.quantized is not None
+    assert cfg.linear_format("model.layers.1.mlp.experts.gate_proj") == "nvfp4"
+    assert cfg.linear_format("model.layers.41.mlp.experts.down_proj") == "nvfp4"
+    assert cfg.linear_format("model.layers.0.mlp.gate_proj") == "bfloat16"
+    assert cfg.linear_format("model.layers.1.self_attn.q_b_proj") == "bfloat16"
+    assert cfg.linear_format("model.layers.1.mlp.shared_experts.gate_proj") == "bfloat16"
+    assert cfg.linear_format("model.layers.1.engram_layer.value_proj") == "bfloat16"
+    assert cfg.linear_format("lm_head") == "bfloat16"
+
+    # Reject quantized KV cache or non-16 group size in ModelOpt NVFP4 metadata.
+    bad_kv = json.loads(json.dumps(raw))
+    bad_kv["quantization_config"]["kv_cache_quant_algo"] = "FP8"
+    with pytest.raises(ValueError, match="unquantized KV"):
+        resolve_hy4_quantization(bad_kv)
+    bad_group = json.loads(json.dumps(raw))
+    bad_group["quantization_config"]["group_size"] = 32
+    with pytest.raises(ValueError, match="group_size=16"):
+        resolve_hy4_quantization(bad_group)
+
+    # inspect_replacement must compute GPU weight bytes directly rather than scaling by 227 GB stored_bytes.
+    resolved = resolve(str(tmp_path))
+    ckpt = resolved.checkpoint
+    assert isinstance(ckpt, Hy4FlashCheckpoint)
+    assert 98_000_000_000 < ckpt.device_bytes < 103_000_000_000
+    assert 92_000_000_000 < ckpt.scale_compressed_device_bytes["csf"] < 97_000_000_000
+    assert ckpt.bf16_target_dense_bytes > 10_000_000_000
+    assert ckpt.bf16_draft_dense_bytes > 1_400_000_000
+
+    # Verify --online-mxfp8-scope target-dense composes with BF12 lm_head, BF12 draft body, and --engram-quantization.
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    args = parse_args(
+        [
+            "export",
+            str(tmp_path),
+            "--gpus",
+            "0",
+            "--online-mxfp8",
+            "--online-mxfp8-scope",
+            "target-dense",
+            "--lm-head-quantization",
+            "bf12",
+            "--swa-kv-quantization",
+            "mxfp8",
+            "--draft-body-quantization",
+            "bf12",
+            "--engram-quantization",
+            "nvfp4",
+        ],
+        recipes=recipes(),
+    )
+    params = preparation.resolve_parameters(resolved, args, configuration)
+    assert params.online_mxfp8.enabled is True
+    assert params.online_mxfp8.effective_scope == "target-dense"
+    assert params.engram_quantization.engram_quantization == "nvfp4"
+    adjusted = RECIPE.weights_bytes(ckpt, 1, params)
+    assert adjusted < 90_000_000_000
+
+    # --draft-body-quantization bf12 still conflicts with --online-mxfp8-scope all.
+    conflict_params = replace(
+        params,
+        online_mxfp8=replace(params.online_mxfp8, scope="all"),
+        lm_head_quantization=replace(params.lm_head_quantization, lm_head_quantization=None),
+    )
+    sm120 = type("GPU", (), {"capability": (12, 0)})()
+    with pytest.raises(UsageError, match="draft-body-quantization bf12"):
+        conflict_params.validate(ParameterContext(gpus=(sm120,), root=conflict_params))
+
+
+def test_unfused_per_expert_nvfp4_loader_and_fast_linear_format(tmp_path):
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.hy4_flash.weights import Hy4WeightLoader
+
+    raw = _synthetic_config_dict()
+    raw["quantization_config"] = _radixark_nvfp4_quantization_config()
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    cfg = ModelConfig.load(tmp_path)
+    small_cfg = ModelConfig(
+        raw=cfg.raw,
+        text={**cfg.text, "n_routed_experts": 4, "routed_expert_hidden_size": 128, "moe_intermediate_size": 128},
+        sparse_layers=cfg.sparse_layers,
+        swa_layers=cfg.swa_layers,
+        engram_layers=cfg.engram_layers,
+        engram_head_vocab_sizes=cfg.engram_head_vocab_sizes,
+        rope_theta_indexed=cfg.rope_theta_indexed,
+        rope_theta_sliding=cfg.rope_theta_sliding,
+        mrope_section=cfg.mrope_section,
+        quantized=cfg.quantized,
+        draft=cfg.draft,
+        vision=cfg.vision,
+    )
+    manifest = SimpleNamespace(metadata_path=tmp_path, tensors={})
+    loader = Hy4WeightLoader(
+        manifest,
+        torch.device("cpu"),
+        config=small_cfg,
+        shard=SimpleNamespace(world_size=1),
+        online_mxfp8=True,
+        online_mxfp8_scope="target-dense",
+    )
+    assert loader._quantize_target_dense is True
+    assert loader._quantize_draft_dense is False
+
+    prefix = "model.layers.1.mlp.experts"
+    sources: dict[str, torch.Tensor] = {
+        "model.layers.1.self_attn.q_a_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+        "model.layers.1.self_attn.bad_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+        "model.layers.1.self_attn.bad_proj.weight_scale": torch.zeros((16, 1), dtype=torch.uint8),
+    }
+    for i in range(4):
+        in_s = torch.tensor(0.01 * (i + 1), dtype=torch.float32)
+        w2_s = torch.tensor(0.02 * (i + 1), dtype=torch.float32)
+        dn_in = torch.tensor(0.03 * (i + 1), dtype=torch.float32)
+        dn_w2 = torch.tensor(0.04 * (i + 1), dtype=torch.float32)
+        for proj, isc, wsc in (("up_proj", in_s, w2_s), ("gate_proj", in_s, w2_s), ("down_proj", dn_in, dn_w2)):
+            sources[f"{prefix}.{i}.{proj}.weight"] = torch.zeros((128, 64), dtype=torch.uint8)
+            sources[f"{prefix}.{i}.{proj}.weight_scale"] = torch.zeros((128, 8), dtype=torch.float8_e4m3fn)
+            sources[f"{prefix}.{i}.{proj}.input_scale"] = isc
+            sources[f"{prefix}.{i}.{proj}.weight_scale_2"] = wsc
+    loader._sources = sources
+
+    assert loader.linear_format("model.layers.1.self_attn.q_a_proj") == "bfloat16"
+    with pytest.raises(ValueError, match="missing quantized_layers declaration"):
+        loader.linear_format("model.layers.1.self_attn.bad_proj")
+
+    captured = {}
+
+    def _capture_load_fp4(expert_prefixes, **kwargs):
+        captured["prefixes"] = expert_prefixes
+        captured["kwargs"] = kwargs
+        return "prepared_experts"
+
+    loader.load_fp4_experts = _capture_load_fp4
+    loader._a4_prefill_enabled = lambda: True
+    loader._scale_scratch = lambda: None
+
+    result = loader._load_nvfp4_experts(prefix)
+    assert result == "prepared_experts"
+    assert captured["prefixes"] == tuple(f"{prefix}.{i}" for i in range(4))
+    sv = captured["kwargs"]["scale_vectors"]
+    assert torch.allclose(sv[0], torch.tensor([0.02, 0.04, 0.06, 0.08]))
+    assert torch.allclose(sv[1], torch.tensor([0.04, 0.08, 0.12, 0.16]))
+    assert torch.allclose(sv[2], torch.tensor([0.01, 0.02, 0.03, 0.04]).reciprocal())
+    assert torch.allclose(sv[3], torch.tensor([0.03, 0.06, 0.09, 0.12]).reciprocal())
+
+    # Mismatched gate_proj vs up_proj scale must be rejected explicitly.
+    loader._sources[f"{prefix}.2.gate_proj.weight_scale_2"] = torch.tensor(0.999, dtype=torch.float32)
+    with pytest.raises(ValueError, match="gate_proj and up_proj weight_scale_2 must match"):
+        loader._load_nvfp4_experts(prefix)
+
+
+def test_bf16_engram_stream_quantization_nvfp4_fp8_and_cleanup(tmp_path):
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        ENGRAM_FP8_SCALE_BYTES,
+        ENGRAM_HEAD_DIM,
+        ENGRAM_NVFP4_ROW_BYTES,
+        ENGRAM_NVFP4_SCALE_BYTES,
+        Tables,
+        quantize_engram_fp8_chunk,
+        quantize_engram_nvfp4_chunk,
+        resolve_engram_table_sources,
+    )
+
+    raw = _synthetic_config_dict()
+    tiny_hvs = {str(lid): [[4] * 8, [4] * 8] for lid in (2, 12, 22, 32)}
+    raw["text_config"]["engram_layer_head_vocab_sizes"] = tiny_hvs
+    raw["text_config"]["engram_pad_id"] = 2
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(raw))
+
+    gen = torch.Generator().manual_seed(42)
+    tensors: dict[str, torch.Tensor] = {
+        "model.layers.1.engram_layer.lookup_table": torch.arange(16, dtype=torch.int64),
+    }
+    bf16_ref: dict[int, torch.Tensor] = {}
+    for layer in (1, 11, 21, 31):
+        t = (torch.randn(64, ENGRAM_HEAD_DIM, generator=gen) * 0.35).to(torch.bfloat16)
+        t[0] = 0.0
+        bf16_ref[layer] = t
+        tensors[f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"] = t
+
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(tensors, str(snap / shard_name))
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": (snap / shard_name).stat().st_size},
+                "weight_map": {k: shard_name for k in tensors},
+            }
+        )
+    )
+
+    manifest = inspect_indexed_checkpoint(snap)
+    cfg = ModelConfig.load(snap, manifest=manifest)
+
+    # 1. Default (None) -> NVFP4_E4M3_GLOBAL
+    specs_nvfp4, sources_nvfp4, staged_nvfp4 = resolve_engram_table_sources(
+        manifest,
+        cfg,
+        compressed_vocab=16,
+        seed=0,
+        device=torch.device("cpu"),
+        staging_dir=tmp_path / "stage_nvfp4",
+    )
+    assert staged_nvfp4 is not None
+    staged_path = staged_nvfp4.path
+    assert staged_path.is_dir()
+    lut = torch.tensor(_FP4_SIGNED_VALUES, dtype=torch.float32)
+    for spec in specs_nvfp4:
+        assert spec.encoding == "NVFP4_E4M3_GLOBAL"
+        assert spec.global_scale is not None and spec.global_scale > 0.0
+        w_src, s_src = sources_nvfp4[spec.layer]
+        assert w_src.nbytes == 64 * ENGRAM_NVFP4_ROW_BYTES
+        assert s_src.nbytes == 64 * ENGRAM_NVFP4_SCALE_BYTES
+        packed = torch.frombuffer(bytearray(w_src.path.read_bytes()), dtype=torch.uint8).view(
+            64, ENGRAM_NVFP4_ROW_BYTES
+        )
+        scales = torch.frombuffer(bytearray(s_src.path.read_bytes()), dtype=torch.uint8).view(
+            64, ENGRAM_NVFP4_SCALE_BYTES
+        )
+        dq = dequantize_nvfp4_engram(packed, scales, spec.global_scale, lut, dtype=torch.float32)
+        ref = bf16_ref[spec.layer].float()
+        assert torch.equal(dq[0], torch.zeros(ENGRAM_HEAD_DIM))
+        cos = F.cosine_similarity(dq[1:].reshape(-1), ref[1:].reshape(-1), dim=0).item()
+        assert cos > 0.99
+
+    tables_view = Tables(
+        specs=specs_nvfp4,
+        token_map=tuple(range(16)),
+        pad_token_id=2,
+        compressed_vocabulary=16,
+        sources=sources_nvfp4,
+        inputs={1: object()},
+        mailboxes={1: object()},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        timings=object(),
+        staged_dir=staged_nvfp4,
+    )
+    meta = tables_view.export_metadata()
+    assert len(meta["tables"]) == 4
+    assert all(t["encoding"] == "NVFP4_E4M3_GLOBAL" for t in meta["tables"])
+    # export_core() calls prepared.close() during "Release preparation resources" before combine()
+    # reads the exported Engram plane paths in "Assemble core payloads": runtime buffers must drop,
+    # while staged plane files remain readable until core_data is dropped or forcibly closed.
+    tables_view.close()
+    assert tables_view.inputs == {}
+    assert tables_view.mailboxes == {}
+    assert tables_view.sequence is None
+    assert tables_view.timings is None
+    assert staged_path.is_dir()
+    for entry in meta["tables"]:
+        for key in ("weights", "scales"):
+            seg = entry[key][0]
+            assert Path(seg["path"]).is_file()
+            assert Path(seg["path"]).stat().st_size == seg["nbytes"]
+    # Explicit forced release cleans up immediately.
+    tables_view.close(release_staged=True)
+    assert not staged_path.exists()
+
+    # 2. Explicit fp8 -> FP8_E4M3_E8M0
+    specs_fp8, sources_fp8, staged_fp8 = resolve_engram_table_sources(
+        manifest,
+        cfg,
+        compressed_vocab=16,
+        seed=0,
+        device=torch.device("cpu"),
+        engram_quantization="fp8",
+        staging_dir=tmp_path / "stage_fp8",
+    )
+    assert staged_fp8 is not None
+    staged_fp8_path = staged_fp8.path
+    for spec in specs_fp8:
+        assert spec.encoding == "FP8_E4M3_E8M0"
+        assert spec.global_scale is None
+        w_src, s_src = sources_fp8[spec.layer]
+        assert w_src.nbytes == 64 * ENGRAM_HEAD_DIM
+        assert s_src.nbytes == 64 * ENGRAM_FP8_SCALE_BYTES
+        q = (
+            torch.frombuffer(bytearray(w_src.path.read_bytes()), dtype=torch.uint8)
+            .view(torch.float8_e4m3fn)
+            .view(64, ENGRAM_HEAD_DIM)
+        )
+        sc = torch.frombuffer(bytearray(s_src.path.read_bytes()), dtype=torch.uint8).view(
+            64, ENGRAM_FP8_SCALE_BYTES
+        )
+        exp = sc.float() - 127.0
+        dq = (q.float().view(64, ENGRAM_FP8_SCALE_BYTES, 32) * torch.exp2(exp).unsqueeze(-1)).view(
+            64, ENGRAM_HEAD_DIM
+        )
+        ref = bf16_ref[spec.layer].float()
+        assert torch.equal(dq[0], torch.zeros(ENGRAM_HEAD_DIM))
+        cos = F.cosine_similarity(dq[1:].reshape(-1), ref[1:].reshape(-1), dim=0).item()
+        assert cos > 0.999
+    staged_fp8.close()
+    assert not staged_fp8_path.exists()
+
+    # 3. Direct chunk quantizer shapes + rejection of conflicting --engram-quantization on pre-quantized tables.
+    p_chk, s_chk = quantize_engram_nvfp4_chunk(bf16_ref[1], float(bf16_ref[1].abs().amax().item()) / (448.0 * 4.0))
+    q_chk, e_chk = quantize_engram_fp8_chunk(bf16_ref[1])
+    assert p_chk.shape == (64, ENGRAM_NVFP4_ROW_BYTES) and s_chk.shape == (64, ENGRAM_NVFP4_SCALE_BYTES)
+    assert q_chk.shape == (64, ENGRAM_HEAD_DIM) and e_chk.shape == (64, ENGRAM_FP8_SCALE_BYTES)
+
+    preq_snap = tmp_path / "preq_snap"
+    preq_snap.mkdir()
+    (preq_snap / "config.json").write_text(json.dumps(raw))
+    preq_tensors = {"model.layers.1.engram_layer.lookup_table": torch.arange(16, dtype=torch.int64)}
+    for layer in (1, 11, 21, 31):
+        qf, sf = quantize_engram_fp8_chunk(bf16_ref[layer])
+        preq_tensors[f"model.layers.{layer}.engram_layer.multi_head_embedding.weight"] = qf
+        preq_tensors[f"model.layers.{layer}.engram_layer.multi_head_embedding.scale"] = sf.view(torch.float8_e8m0fnu)
+    save_file(preq_tensors, str(preq_snap / shard_name))
+    (preq_snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": (preq_snap / shard_name).stat().st_size},
+                "weight_map": {k: shard_name for k in preq_tensors},
+            }
+        )
+    )
+    preq_manifest = inspect_indexed_checkpoint(preq_snap)
+    with pytest.raises(ValueError, match="already FP8_E4M3_E8M0"):
+        resolve_engram_table_sources(
+            preq_manifest,
+            cfg,
+            compressed_vocab=16,
+            seed=0,
+            device=torch.device("cpu"),
+            engram_quantization="nvfp4",
+        )
+
+
+def test_engram_mount_detection_and_staging_root(tmp_path):
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        _is_ram_backed_fs,
+        _mount_fstype,
+        _resolve_staging_root,
+    )
+
+    ram_dir = (tmp_path / "ram_stage").resolve()
+    ram_dir.mkdir()
+    disk_under_ram = (ram_dir / "disk").resolve()
+    disk_under_ram.mkdir()
+    spaced_dir = (tmp_path / "my stage").resolve()
+    spaced_dir.mkdir()
+    snap_dir = (tmp_path / "snap").resolve()
+    snap_dir.mkdir()
+
+    def _esc(p: Path) -> str:
+        return str(p).replace(" ", r"\040")
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "\n".join(
+            [
+                "1 0 0:1 / / rw - rootfs rootfs rw",
+                "2 1 8:1 / / rw - ext4 /dev/nvme0n1p1 rw",
+                f"3 2 0:2 / {_esc(ram_dir)} rw - tmpfs tmpfs rw",
+                f"4 3 8:2 / {_esc(disk_under_ram)} rw - ext4 /dev/nvme0n1p2 rw",
+                f"5 2 0:3 / {_esc(spaced_dir)} rw - tmpfs tmpfs rw",
+            ]
+        )
+        + "\n"
+    )
+
+    assert _mount_fstype(snap_dir, mountinfo) == "ext4"
+    assert _mount_fstype(ram_dir, mountinfo) == "tmpfs"
+    assert _mount_fstype(disk_under_ram, mountinfo) == "ext4"
+    assert _mount_fstype(spaced_dir, mountinfo) == "tmpfs"
+    assert _is_ram_backed_fs(ram_dir, mountinfo)
+    assert not _is_ram_backed_fs(disk_under_ram, mountinfo)
+
+    # Multi-GiB explicit staging on tmpfs is rejected; sub-GiB is allowed; disk mount is allowed.
+    with pytest.raises(RuntimeError, match=r"\[paths\] kernel_cache"):
+        _resolve_staging_root(ram_dir, snap_dir, 2 << 30, mountinfo=mountinfo)
+    assert _resolve_staging_root(ram_dir, snap_dir, 64 << 20, mountinfo=mountinfo) == ram_dir
+    assert _resolve_staging_root(disk_under_ram, snap_dir, 2 << 30, mountinfo=mountinfo) == disk_under_ram
+
+
+def test_bf16_engram_multichunk_streaming_and_token_map(tmp_path):
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.hy4_flash.config import ModelConfig
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        ENGRAM_HEAD_DIM,
+        Tables,
+        _stream_quantize_bf16_engram_table,
+        quantize_engram_fp8_chunk,
+        quantize_engram_nvfp4_chunk,
+    )
+
+    gen = torch.Generator().manual_seed(123)
+    bf16 = (torch.randn(64, ENGRAM_HEAD_DIM, generator=gen) * 0.4).to(torch.bfloat16)
+    bf16[0] = 0.0
+    bf16[13] = 0.0
+
+    prefix = b"\xaa" * 37
+    raw_file = tmp_path / "table.bin"
+    raw_bytes = bf16.contiguous().view(torch.uint8).numpy().tobytes()
+    raw_file.write_bytes(prefix + raw_bytes)
+
+    class _Recorder:
+        def __init__(self):
+            self.messages: list[str] = []
+
+        def update(self, msg: str) -> None:
+            self.messages.append(msg)
+
+    # 1. Multi-chunk NVFP4 with uneven tail (64 = 4*13 + 12) matches single-chunk bit-for-bit.
+    nvfp4_dir = tmp_path / "nvfp4"
+    nvfp4_dir.mkdir()
+    rec_nvfp4 = _Recorder()
+    w_src, s_src, gscale = _stream_quantize_bf16_engram_table(
+        src_path=raw_file,
+        src_offset=len(prefix),
+        rows=64,
+        layer=1,
+        target_format="nvfp4",
+        device=torch.device("cpu"),
+        out_dir=nvfp4_dir,
+        chunk_rows=13,
+        stage=rec_nvfp4,
+        layer_label="quantizing BF16 layer 1 (1/4) -> nvfp4",
+    )
+    assert gscale is not None
+    ref_w, ref_s = quantize_engram_nvfp4_chunk(bf16, gscale)
+    assert w_src.path.read_bytes() == ref_w.view(torch.uint8).numpy().tobytes()
+    assert s_src.path.read_bytes() == ref_s.view(torch.uint8).numpy().tobytes()
+    assert any("scan 100%" in m and "MiB/s in" in m for m in rec_nvfp4.messages)
+    assert any("100%" in m and "MiB/s out" in m for m in rec_nvfp4.messages)
+
+    # 2. Multi-chunk FP8 with uneven tail matches single-chunk bit-for-bit.
+    fp8_dir = tmp_path / "fp8"
+    fp8_dir.mkdir()
+    rec_fp8 = _Recorder()
+    w_fp8, s_fp8, gscale_fp8 = _stream_quantize_bf16_engram_table(
+        src_path=raw_file,
+        src_offset=len(prefix),
+        rows=64,
+        layer=11,
+        target_format="fp8",
+        device=torch.device("cpu"),
+        out_dir=fp8_dir,
+        chunk_rows=13,
+        stage=rec_fp8,
+        layer_label="quantizing BF16 layer 11 (2/4) -> fp8",
+    )
+    assert gscale_fp8 is None
+    ref_qf, ref_sf = quantize_engram_fp8_chunk(bf16)
+    assert w_fp8.path.read_bytes() == ref_qf.view(torch.uint8).numpy().tobytes()
+    assert s_fp8.path.read_bytes() == ref_sf.view(torch.uint8).numpy().tobytes()
+    assert any("100%" in m and "MiB/s out" in m for m in rec_fp8.messages)
+
+    # 3. Truncated input raises cleanly.
+    trunc_file = tmp_path / "trunc.bin"
+    trunc_file.write_bytes(raw_bytes[:-4])
+    with pytest.raises(ValueError, match="truncated BF16 Engram read on layer 1"):
+        _stream_quantize_bf16_engram_table(
+            src_path=trunc_file,
+            src_offset=0,
+            rows=64,
+            layer=1,
+            target_format="fp8",
+            device=torch.device("cpu"),
+            out_dir=fp8_dir,
+            chunk_rows=13,
+        )
+
+    # 4. Tables.load_token_map loads normalized vocabulary mapping before weight loading.
+    raw = _synthetic_config_dict()
+    raw["text_config"]["engram_pad_id"] = 2
+    snap = tmp_path / "tok_snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps(raw))
+    shard_name = "model-00001-of-00001.safetensors"
+    save_file(
+        {"model.layers.1.engram_layer.lookup_table": torch.tensor([0, 1, 2, 1, 3, 2], dtype=torch.int64)},
+        str(snap / shard_name),
+    )
+    (snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": (snap / shard_name).stat().st_size},
+                "weight_map": {"model.layers.1.engram_layer.lookup_table": shard_name},
+            }
+        )
+    )
+    manifest = inspect_indexed_checkpoint(snap)
+    cfg = ModelConfig.load(snap, manifest=manifest)
+    token_map, pad_id, compressed_vocab = Tables.load_token_map(manifest, cfg)
+    assert pad_id == 2
+    assert token_map[:6] == (0, 1, 2, 1, 3, 2)
+    assert compressed_vocab == 4
+
+
+def test_engram_staged_dir_survives_export_close_and_cleans_on_drop(tmp_path):
+    import gc
+    import warnings
+    from hyperflare_recipes.recipes.hy4_flash.engram import (
+        ENGRAM_NVFP4_ROW_BYTES,
+        ENGRAM_NVFP4_SCALE_BLOCK,
+        ENGRAM_NVFP4_SCALE_BYTES,
+        FileSource,
+        LayerHashSpec,
+        Tables,
+        _StagedEngramDirectory,
+    )
+
+    # 1. Non-exported Tables (debug-serve / failed prepare_rank) deletes staged_dir immediately on close().
+    staged_debug = _StagedEngramDirectory(tmp_path)
+    debug_path = staged_debug.path
+    (debug_path / "engram_layer_1_weights.bin").write_bytes(b"abcd")
+    t_debug = Tables(
+        specs=(),
+        token_map=(0,),
+        pad_token_id=0,
+        compressed_vocabulary=1,
+        sources={},
+        inputs={1: object()},
+        mailboxes={1: object()},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        timings=None,
+        staged_dir=staged_debug,
+    )
+    t_debug.close()
+    assert not debug_path.exists()
+
+    # 2. Exported Tables retains staged_dir across close() for combine(), then cleans up silently on drop.
+    staged_export = _StagedEngramDirectory(tmp_path)
+    export_path = staged_export.path
+    w_file = export_path / "engram_layer_1_weights.bin"
+    s_file = export_path / "engram_layer_1_scales.bin"
+    w_file.write_bytes(b"w" * ENGRAM_NVFP4_ROW_BYTES)
+    s_file.write_bytes(b"s" * ENGRAM_NVFP4_SCALE_BYTES)
+    spec = LayerHashSpec(
+        layer=1,
+        rows=1,
+        primes=(1,) * 16,
+        offsets=(0,) * 16,
+        multipliers=(1,) * 48,
+        encoding="NVFP4_E4M3_GLOBAL",
+        row_bytes=ENGRAM_NVFP4_ROW_BYTES,
+        scale_bytes=ENGRAM_NVFP4_SCALE_BYTES,
+        scale_block=ENGRAM_NVFP4_SCALE_BLOCK,
+        global_scale=1.0,
+    )
+    t_export = Tables(
+        specs=(spec,),
+        token_map=(0,),
+        pad_token_id=0,
+        compressed_vocabulary=1,
+        sources={1: (FileSource(w_file, 0, ENGRAM_NVFP4_ROW_BYTES), FileSource(s_file, 0, ENGRAM_NVFP4_SCALE_BYTES))},
+        inputs={1: object()},
+        mailboxes={1: object()},
+        sequence=torch.zeros(1, dtype=torch.int64),
+        timings=object(),
+        staged_dir=staged_export,
+    )
+    meta = t_export.export_metadata()
+    t_export.close()
+    assert export_path.is_dir()
+    assert Path(meta["tables"][0]["weights"][0]["path"]).read_bytes() == b"w" * ENGRAM_NVFP4_ROW_BYTES
+    assert Path(meta["tables"][0]["scales"][0]["path"]).read_bytes() == b"s" * ENGRAM_NVFP4_SCALE_BYTES
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        del staged_export, t_export
+        gc.collect()
+    assert not export_path.exists()
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]

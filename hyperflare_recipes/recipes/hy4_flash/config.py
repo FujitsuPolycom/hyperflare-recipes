@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import math
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -113,6 +116,137 @@ class VisionConfig:
     rms_norm_eps: float
 
 
+
+
+def _matches_ignore_pattern(name: str, pattern: str) -> bool:
+    if pattern.startswith("re:"):
+        return bool(re.search(pattern[3:], name))
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _is_ignored(name: str, patterns: tuple[str, ...]) -> bool:
+    if any(_matches_ignore_pattern(name, p) for p in patterns):
+        return True
+    if ".mlp.experts." in name:
+        per_expert = name.replace(".mlp.experts.", ".mlp.experts.0.", 1)
+        if any(_matches_ignore_pattern(per_expert, p) for p in patterns):
+            return True
+    return False
+
+
+def _candidate_linear_names(raw: Mapping) -> tuple[str, ...]:
+    """Return canonical Hy4-flash linear module prefixes (stacked names represent routed experts)."""
+    text = raw.get("text_config", raw)
+    num_layers = int(text.get("num_hidden_layers", 42))
+    layer_types = text.get("layer_types") or ()
+    mlp_types = text.get("mlp_layer_types")
+    engram_layers = {int(x) - 1 for x in (text.get("engram_layer_ids") or ())}
+
+    names: list[str] = ["lm_head"]
+    for i in range(num_layers):
+        p = f"model.layers.{i}"
+        is_idx = (
+            i < len(layer_types)
+            and layer_types[i] in ("indexed_attention", "deepseek_sparse_attention")
+        )
+        for proj in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "kv_b_proj", "linear_gate", "o_proj"):
+            names.append(f"{p}.self_attn.{proj}")
+        if is_idx:
+            for proj in (
+                "query_projection",
+                "token_key_projection",
+                "head_weight_projection",
+                "key_value_projection",
+                "key_gate_projection",
+            ):
+                names.append(f"{p}.self_attn.compressed_indexer.{proj}")
+        is_sparse_mlp = (i > 0) if mlp_types is None else (i < len(mlp_types) and mlp_types[i] == "sparse")
+        if not is_sparse_mlp:
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                names.append(f"{p}.mlp.{proj}")
+        else:
+            names.append(f"{p}.mlp.gate")
+            names.append(f"{p}.mlp.routed_expert_down_proj")
+            names.append(f"{p}.mlp.routed_expert_up_proj")
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                names.append(f"{p}.mlp.shared_experts.{proj}")
+                names.append(f"{p}.mlp.experts.{proj}")
+        if i in engram_layers:
+            for hc in range(HC_MULT):
+                names.append(f"{p}.engram_layer.key_projs.{hc}")
+            names.append(f"{p}.engram_layer.value_proj")
+
+    dfly_layers = raw.get("dfly_num_hidden_layers")
+    if isinstance(dfly_layers, int) and dfly_layers > 0:
+        for i in range(dfly_layers):
+            dp = f"model.dfly_layers.{i}"
+            for proj in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "kv_b_proj", "linear_gate", "o_proj"):
+                names.append(f"{dp}.self_attn.{proj}")
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                names.append(f"{dp}.mlp.{proj}")
+        names.append("model.dfly_layers.mtp_fusion.eh_proj")
+        names.append("model.dfly_layers.confidence_head.proj")
+        for corr in ("hidden_correction", "logit_correction"):
+            for proj in ("gate_proj", "up_proj", "down_proj", "out_proj"):
+                names.append(f"model.dfly_layers.{corr}.{proj}")
+
+    vcfg = raw.get("vision_config")
+    if isinstance(vcfg, Mapping):
+        v_layers = int(vcfg.get("num_hidden_layers", 27))
+        for i in range(v_layers):
+            vp = f"vit.layers.{i}"
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                names.append(f"{vp}.self_attn.{proj}")
+            for proj in ("dense_h_to_4h", "dense_4h_to_h"):
+                names.append(f"{vp}.mlp.{proj}")
+    return tuple(names)
+
+
+def resolve_hy4_quantization(raw: Mapping) -> dict[str, dict] | None:
+    """Resolve ModelOpt MIXED_PRECISION or standard ModelOpt NVFP4 (ignore-glob) metadata."""
+    quant = raw.get("quantization_config")
+    if quant is None:
+        return None
+    if not isinstance(quant, Mapping):
+        raise ValueError(f"unsupported Hy4-flash quantization_config: {quant!r}")
+    method = quant.get("quant_method")
+    algo = quant.get("quant_algo")
+    if method in ("modelopt", "modelopt_mixed") and algo == "MIXED_PRECISION":
+        return dict(quantized_layers(raw))
+    if method == "modelopt" and algo == "NVFP4":
+        if quant.get("kv_cache_quant_algo") is not None or quant.get("kv_cache_scheme") is not None:
+            raise ValueError("Hy4-flash NVFP4 requires unquantized KV cache")
+        top_group = quant.get("group_size")
+        if top_group is not None and top_group != 16:
+            raise ValueError(f"Hy4-flash NVFP4 requires group_size=16, got {top_group!r}")
+        groups = quant.get("config_groups")
+        if groups is not None:
+            group_0 = groups.get("group_0") if isinstance(groups, Mapping) else None
+            weights = group_0.get("weights") if isinstance(group_0, Mapping) else None
+            if (
+                not isinstance(weights, Mapping)
+                or weights.get("num_bits") != 4
+                or weights.get("group_size") != 16
+                or weights.get("type") not in (None, "float")
+            ):
+                raise ValueError("Hy4-flash NVFP4 config_groups.group_0 requires 4-bit float group_size=16 weights")
+        elif top_group != 16:
+            raise ValueError("Hy4-flash NVFP4 requires group_size=16")
+        raw_ignore = quant.get("ignore") if "ignore" in quant else quant.get("exclude_modules", ())
+        if raw_ignore is None:
+            raw_ignore = ()
+        if not isinstance(raw_ignore, (list, tuple)) or any(not isinstance(p, str) for p in raw_ignore):
+            raise ValueError("Hy4-flash NVFP4 ignore/exclude_modules must be a list of glob strings")
+        patterns = tuple(raw_ignore)
+        entry = {"quant_algo": "NVFP4", "group_size": 16}
+        return {
+            name: entry
+            for name in _candidate_linear_names(raw)
+            if not _is_ignored(name, patterns)
+        }
+    raise ValueError(f"unsupported Hy4-flash quantization_config: {quant!r}")
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     raw: dict
@@ -147,6 +281,10 @@ class ModelConfig:
     @classmethod
     def load(cls, metadata_path: Path, *, manifest=None) -> ModelConfig:
         raw = json.loads((Path(metadata_path) / "config.json").read_text())
+        return cls.from_dict(raw, manifest=manifest)
+
+    @classmethod
+    def from_dict(cls, raw: dict, *, manifest=None) -> ModelConfig:
         if raw.get("model_type") != "hy_v4_flash":
             raise ValueError(f"expected model_type='hy_v4_flash', got {raw.get('model_type')!r}")
         text = raw.get("text_config", raw)
@@ -258,7 +396,7 @@ class ModelConfig:
                 f"invalid mrope_section {mrope!r}: must sum to {half} and fit interleaved axis bounds"
             )
 
-        quantized = dict(quantized_layers(raw)) if "quantization_config" in raw else None
+        quantized = resolve_hy4_quantization(raw)
 
         draft = None
         dfly_layers = raw.get("dfly_num_hidden_layers")
