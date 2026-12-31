@@ -13,6 +13,7 @@ from b12x.attention import sparse_mla
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer, write_fp8_index_keys
+from hyperflare_recipes.components.indexer import supports_fp8_prefill_fused_route
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_batch import rotary_positions
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -331,6 +332,16 @@ class PreparedCompressedIndexer:
         step = INDEXER_QUERY_ROWS if mode == "prefill" else tokens
         select_mode = "prefill" if mode == "prefill" else "decode"
         self.slices = tuple((s, min(tokens, s + step)) for s in range(0, tokens, step))
+        prefill_fused_ok = (
+            self.single_request_prefill
+            and supports_fp8_prefill_fused_route(
+                num_heads=INDEX_HEADS,
+                head_dim=INDEX_HEAD_DIM,
+                page_size=INDEX_PAGE_RECORDS,
+                topk=GROUP_TOPK,
+                shared_page_table=True,
+            )
+        )
         self.selectors = tuple(
             PreparedFP8Indexer(
                 scratch.query[s:e],
@@ -352,6 +363,11 @@ class PreparedCompressedIndexer:
                 key_power_of_two=False,
                 examples=examples,
                 example_role=None if examples is None else "hy4.indexer",
+                route=(
+                    "prefill_fused"
+                    if prefill_fused_ok and (e - s) >= 512 and metadata.token_page_table[s:e].stride(0) == 0
+                    else "auto"
+                ),
             ).functional(session=session)
             for s, e in self.slices
         )

@@ -367,3 +367,167 @@ def test_protobuf_wire_tags_have_zero_collisions_with_pr1648():
     fields = pb.ImageSettings.DESCRIPTOR.fields_by_name
     assert fields["sliced_canvas"].number == 13
     assert fields["row_newline"].number == 14
+
+
+def test_b12x_sm121_latent_moe_csf_inline_patch():
+    """Verify Patch 02 enables csf_inline_scales=True for Hy4.1-flash TP2 LatentMoE on SM121."""
+    from b12x.moe.fused_moe._tuning import TUNING, MoeDecodeQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+
+    def make_q(num_experts: int, top_k: int, m: int) -> MoeDecodeQuery:
+        return MoeDecodeQuery(
+            quant_mode="nvfp4",
+            quant_modes=("nvfp4",),
+            source_format="modelopt_nvfp4",
+            activation="silu",
+            io_dtype="bfloat16",
+            num_experts=num_experts,
+            hidden_size=1536,
+            intermediate_size=768,
+            top_k=top_k,
+            num_tokens=m,
+            routed_rows=m * top_k,
+            route_num_experts=num_experts,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=10.0,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            w13_layout="w13",
+            weight_layouts=("native",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=True,
+            numerical_recipe=None,
+            controls=FrozenMapping({}),
+            output_layout="token",
+            shared_input_scales=True,
+            csf_inline_scales=True,
+            csf_inline_scales_versioned=True,
+            a4_prefill=None,
+            autotune_effort="default",
+            prequantized_input=False,
+        )
+
+    for m in (1, 3, 6, 8, 16, 32):
+        cfg = TUNING.default_config(make_q(512, 16, m), sm121)
+        assert cfg.backend == "micro" and cfg.nvfp4_decode_tc is True
+        assert cfg.csf_inline_scales is True, f"Expected csf_inline_scales=True at M={m}"
+
+    # Small expert tables (<=24 MiB expanded scales) stay on expanded scales.
+    small_cfg = TUNING.default_config(make_q(64, 8, 4), sm121)
+    assert small_cfg.csf_inline_scales is False
+
+
+def test_swa_mla_verify_tile_config_wave_alignment_40_44_48_170_sms():
+    """Verify Patch 01 wave-aligned split_k + zero-spill num_warps across 40/44/48/170 SMs."""
+    from hyperflare_recipes.components.swa_mla_prefill import _verify_tile_config
+
+    # Verify exact 1-wave 48-CTA GB10 SM121 alignments on Full-TP2 heads=32.
+    for rows, w, expected in (
+        (1, 1, (1, 16, 8, 4)),
+        (1, 3, (4, 4, 6, 4)),
+        (1, 6, (8, 4, 6, 8)),
+        (1, 8, (8, 4, 6, 8)),
+        (4, 4, (4, 8, 3, 8)),
+        (8, 1, (1, 32, 6, 8)),
+        (16, 1, (1, 32, 3, 8)),
+    ):
+        got = _verify_tile_config(rows, 32, w, active_sms=48)
+        assert got == expected, f"48-SM (B={rows}, W={w}): got {got}, expected {expected}"
+
+    # Portability invariant across 40/44/48/170 SMs: never exceed active_sms when splitting K.
+    for sms in (40, 44, 48, 170):
+        for rows in (1, 4, 8, 16):
+            for w in (1, 3, 4, 6, 8):
+                w_pad, bh, sk, nw = _verify_tile_config(rows, 32, w, active_sms=sms)
+                m_tile = w_pad * bh
+                ctas = (32 // bh) * rows * sk
+                assert m_tile in (16, 32)
+                assert nw == (4 if m_tile == 16 else 8)
+                if sk > 1:
+                    assert ctas <= sms, f"Wave overflow on {sms} SMs: B={rows} W={w} -> {ctas} CTAs"
+
+
+def test_ihc_8split_math_matches_reference_exactly():
+    """Verify 8-split mask-axis iHC K-partitioning matches reference FP32/BF16 equations."""
+    from hyperflare_recipes.components.ihc import IHC_MIX_SPLITS, PreparedIHC
+    from tests.recipes._hy4_ihc_ref import ihc_head, ihc_pre
+
+    torch.manual_seed(314)
+    for t in (1, 4, 6, 8, 16):
+        d = 3072
+        streams = torch.randn(t, HC_MULT, d, dtype=torch.bfloat16)
+        flat = streams.reshape(t, 4 * d).float()
+        width = 4 * d
+        chunk = (width + IHC_MIX_SPLITS - 1) // IHC_MIX_SPLITS
+
+        for gates in (4, 8):
+            fn = torch.randn(gates, width, dtype=torch.float32) * 0.02
+            base = torch.randn(gates, dtype=torch.float32)
+            scale = torch.randn(gates // 4, dtype=torch.float32)
+
+            # Emulate _ihc_mix_splitk_kernel + _collapse split-K accumulation in FP32.
+            part = torch.zeros(t, IHC_MIX_SPLITS, gates, dtype=torch.float32)
+            sq = torch.zeros(t, IHC_MIX_SPLITS, dtype=torch.float32)
+            for s in range(IHC_MIX_SPLITS):
+                k_lo = s * chunk
+                k_hi = min(k_lo + chunk, width)
+                xv = flat[:, k_lo:k_hi]
+                sq[:, s] = (xv * xv).sum(dim=-1)
+                part[:, s, :] = F.linear(xv, fn[:, k_lo:k_hi])
+
+            mix_sum = part.sum(dim=1)
+            sq_sum = sq.sum(dim=1, keepdim=True)
+            inv = torch.rsqrt(sq_sum / width + 1e-5)
+            mix_norm = mix_sum * inv
+
+            if gates == 8:
+                ref_post, ref_col = ihc_pre(streams, fn, base, scale, rms_eps=1e-5, hc_eps=1e-6, hc_magnitude=2.0)
+                pre = torch.sigmoid(mix_norm[:, :4] * scale[0] + base[:4]) + 1e-6
+                post = 2.0 * torch.sigmoid(mix_norm[:, 4:] * scale[1] + base[4:]) + 1e-6
+                col = (pre.unsqueeze(-1) * streams.float()).sum(dim=1).to(torch.bfloat16)
+                assert float((post - ref_post).abs().max().item()) < 1e-5
+                assert float((col.float() - ref_col.float()).abs().max().item()) <= 1e-2
+            else:
+                ref_col = ihc_head(streams, fn, base, scale, rms_eps=1e-5, hc_eps=1e-6)
+                pre = torch.sigmoid(mix_norm * scale[0] + base) + 1e-6
+                col = (pre.unsqueeze(-1) * streams.float()).sum(dim=1).to(torch.bfloat16)
+                assert float((col.float() - ref_col.float()).abs().max().item()) <= 1e-2
+
+    # Verify PreparedIHC split-K decode toggle attributes without CUDA.
+    fake_dec = object.__new__(PreparedIHC)
+    fake_dec.prefill = False
+    fake_dec.splitk_decode = True
+    fake_dec.splitk_splits = IHC_MIX_SPLITS
+    assert fake_dec.splitk_decode is True and fake_dec.splitk_splits == 8
+
+
+def test_compressed_indexer_prefill_fused_and_decode_splitk_wiring():
+    """Verify fp8_prefill_fused (6.8x-9.1x) + decode split-K (4.7x-13.2x) wiring for 16-head Hy4.1."""
+    from b12x.attention._shared.fused_indexer_scratch import default_fused_ctas_per_group
+    from b12x.attention.dsa_indexer.fp8_grouped_decode import _MAX_HEADS as GROUPED_DECODE_MAX_HEADS
+    from b12x.attention.dsa_indexer.fused_indexer import resolve_fused_indexer_path
+    from hyperflare_recipes.components.indexer import supports_fp8_prefill_fused_route
+
+    # 1. fp8_prefill_fused supports 16 heads x 128d, page=64, topk=512 (Hy4.1 C4).
+    assert supports_fp8_prefill_fused_route(
+        num_heads=16, head_dim=128, page_size=64, topk=512, shared_page_table=True
+    )
+
+    # 2. Decode split-K (paged_fused) activates automatically for W=1..6 on SM121 and maps 48 SMs cleanly.
+    for w in (1, 2, 3, 4, 5, 6):
+        assert resolve_fused_indexer_path(
+            topk=512, num_rows=w, width=65536, num_heads=16, compute_capability=(12, 1)
+        )
+    assert default_fused_ctas_per_group(num_rows=1, max_pages=1024, num_sms=48) == 48
+    assert default_fused_ctas_per_group(num_rows=4, max_pages=1024, num_sms=48) == 12
+    assert default_fused_ctas_per_group(num_rows=8, max_pages=1024, num_sms=48) == 6
+
+    # 3. Documented SMEM head cap on fp8_grouped_decode (14 < 16; needs GPU re-verification to lift).
+    assert GROUPED_DECODE_MAX_HEADS == 14

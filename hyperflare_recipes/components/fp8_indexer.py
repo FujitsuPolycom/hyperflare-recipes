@@ -12,7 +12,7 @@ from b12x.attention import dsa_indexer
 from b12x.attention.dsa_indexer import glm_pool, write_glm_pool as _write_pool
 from b12x.preparation import PreparedCall
 
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import PreparedSparseIndexer, _dsa_caps_supports_field
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
@@ -176,7 +176,8 @@ class PreparedFP8Indexer:
 
     def __init__(self, query, weights, cache, pages, lengths, active, output, *,
                  mode, session, name, workspace, buffers=None, prefill_records_per_call=None, topk=512, scores=None,
-                 head_weight_scale=None, hadamard=True, key_power_of_two=True, examples=None, example_role=None):
+                 head_weight_scale=None, hadamard=True, key_power_of_two=True, examples=None, example_role=None,
+                 route: str = "auto"):
         if type(hadamard) is not bool or type(key_power_of_two) is not bool:
             raise ValueError("FP8 Hadamard and key power-of-two declarations must be booleans")
         if head_weight_scale is not None and (type(head_weight_scale) not in (int, float)
@@ -215,10 +216,22 @@ class PreparedFP8Indexer:
         self.pages = pages
         self.packed_pages = (pages if mode == "prefill" or (pages.is_contiguous() and pages.dtype == torch.int32)
                              else zeros("packed_pages", pages.shape, torch.int32))
-        caps = dsa_indexer.Caps(device=query.device, num_q_heads=heads, max_q_rows=rows,
-            max_page_table_width=pages.shape[1], topk=topk, mode=mode,
-            supertile_k=(min(prefill_records_per_call, pages.shape[1] * 64)
-                         if mode == "prefill" and prefill_records_per_call is not None else 0))
+        caps_kwargs = {
+            "device": query.device,
+            "num_q_heads": heads,
+            "max_q_rows": rows,
+            "max_page_table_width": pages.shape[1],
+            "topk": topk,
+            "mode": mode,
+            "supertile_k": (
+                min(prefill_records_per_call, pages.shape[1] * 64)
+                if mode == "prefill" and prefill_records_per_call is not None
+                else 0
+            ),
+        }
+        if route != "auto" and _dsa_caps_supports_field("route"):
+            caps_kwargs["route"] = route
+        caps = dsa_indexer.Caps(**caps_kwargs)
         self.selection = PreparedSparseIndexer(self.quantized, self.scaled_weights, cache,
             self.packed_pages, lengths, active, output, caps=caps, session=session,
             name=name + ".select", workspace=workspace, scores=scores)

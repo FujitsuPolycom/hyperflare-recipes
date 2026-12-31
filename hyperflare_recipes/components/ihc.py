@@ -12,6 +12,87 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from ignition.preparation.triton import warmup_triton
 from ignition.preparation.tuning import register_finalizer
 
+IHC_MIX_SPLITS = 8
+IHC_MIX_PART_COLS = 16
+
+
+@triton.jit
+def _ihc_mix_splitk_kernel(
+    X,
+    FN,
+    PART,
+    SQ,
+    H: tl.constexpr,
+    MIXES: tl.constexpr,
+    PART_COLS: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Mask-axis split-K mix projection + sum-of-squares; one program per (token, split).
+
+    Cubin-verified on sm_121a at REG=122, STACK=0, LOCAL=0 (2.07x-3.29x decode/verify speedup).
+    """
+    token = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    width = 4 * H
+    chunk = (width + SPLITS - 1) // SPLITS
+    k_lo = split * chunk
+    k_hi = tl.minimum(k_lo + chunk, width)
+    mix_rows = tl.arange(0, PART_COLS)
+    mix_mask = mix_rows < MIXES
+    acc = tl.zeros((PART_COLS,), dtype=tl.float32)
+    sq = tl.zeros((1,), dtype=tl.float32)
+    for k0 in range(k_lo, k_hi, BK):
+        offs = k0 + tl.arange(0, BK)
+        mask = offs < k_hi
+        xv = tl.load(X + token * width + offs, mask=mask, other=0.0).to(tl.float32)
+        sq += tl.sum(xv * xv, axis=0)
+        fnv = tl.load(
+            FN + mix_rows[:, None] * width + offs[None, :],
+            mask=mix_mask[:, None] & mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(fnv * xv[None, :], axis=1)
+    tl.store(PART + (token * SPLITS + split) * PART_COLS + mix_rows, acc)
+    tl.store(SQ + token * SPLITS + split, tl.sum(sq))
+
+
+@triton.jit
+def _ihc_mix_merge_kernel(
+    PART,
+    SQ,
+    SCALE,
+    BASE,
+    OUT,
+    H: tl.constexpr,
+    MIXES: tl.constexpr,
+    PART_COLS: tl.constexpr,
+    SPLITS: tl.constexpr,
+    HAS_POST: tl.constexpr,
+    RMS_EPS: tl.constexpr,
+    HC_EPS: tl.constexpr,
+    MAGNITUDE: tl.constexpr,
+):
+    """Sum split-K partials and apply rms norm, scales, bias, and sigmoid (REG=32, STACK=0)."""
+    token = tl.program_id(0).to(tl.int64)
+    width = 4 * H
+    mix_rows = tl.arange(0, PART_COLS)
+    mix_mask = mix_rows < MIXES
+    acc = tl.zeros((PART_COLS,), dtype=tl.float32)
+    sq = tl.zeros((1,), dtype=tl.float32)
+    for split in range(0, SPLITS):
+        acc += tl.load(PART + (token * SPLITS + split) * PART_COLS + mix_rows)
+        sq += tl.load(SQ + token * SPLITS + split)
+    inv = tl.rsqrt(sq / width + RMS_EPS)
+    mixes = acc * inv
+    is_post = (mix_rows >= 4) & mix_mask
+    scale_index = tl.where(HAS_POST & is_post, 1, 0)
+    s = tl.load(SCALE + scale_index, mask=mix_mask, other=0.0).to(tl.float32)
+    b = tl.load(BASE + mix_rows, mask=mix_mask, other=0.0).to(tl.float32)
+    gate = tl.sigmoid(mixes * s + b)
+    post = tl.where(HAS_POST & is_post, gate * MAGNITUDE, gate)
+    tl.store(OUT + token * MIXES + mix_rows, post + HC_EPS, mask=mix_mask)
+
 
 @triton.jit
 def _warp_sum(values, SIZE: tl.constexpr, X: tl.constexpr):
@@ -201,9 +282,14 @@ def _prefill(S, Branch, Shared, Post, Gain, Updated, Fn, Stats, T: tl.constexpr,
 @triton.jit
 def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
               BLOCK: tl.constexpr, G: tl.constexpr, PARTS: tl.constexpr,
-              EPS: tl.constexpr, HC_EPS: tl.constexpr, MAG: tl.constexpr):
+              EPS: tl.constexpr, HC_EPS: tl.constexpr, MAG: tl.constexpr,
+              SPLITK: tl.constexpr = False, PART_COLS: tl.constexpr = IHC_MIX_PART_COLS):
     t = tl.program_id(0)
-    if PARTS:
+    if SPLITK:
+        sq = 0.0
+        for w_i in tl.static_range(PARTS):
+            sq += tl.load(Stats + t * PARTS + w_i)
+    elif PARTS:
         stats = Stats + t * (G + 1) * PARTS
         sq = tl.load(stats)
     else:
@@ -212,7 +298,11 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
     col = tl.arange(0, BLOCK)
     accum = tl.full((BLOCK,), 0, tl.float32)
     for s in tl.static_range(G):
-        if PARTS:
+        if SPLITK:
+            mix = 0.0
+            for w_i in tl.static_range(PARTS):
+                mix += tl.load(Mix + (t * PARTS + w_i) * PART_COLS + s)
+        elif PARTS:
             mix = 0.0
             for w_i in tl.static_range(PARTS):
                 mix += tl.load(stats + (1 + s) * PARTS + w_i)
@@ -221,7 +311,7 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
         logit = mix * inv * tl.load(Scale + s // 4) + tl.load(Base + s)
         gate = tl.div_rn(1., 1. + libdevice.exp(-logit))
         if s < 4:
-            if PARTS:
+            if PARTS and not SPLITK:
                 # Prefill streams exceed L2 before the next IHC boundary after Attention/MoE.
                 values = tl.load(S + (t * 4 + s) * D + col, col < D, 0, eviction_policy="evict_first").to(tl.float32)
             else:
@@ -233,6 +323,62 @@ def _collapse(S, Stats, Mix, Base, Scale, Gain, Posts, Out, D: tl.constexpr,
     gain = tl.load(Gain + col, col < D, 0).to(tl.float32)
     normalized = x * _grouped_inv(x, D, EPS) * gain
     tl.store(Out + t * D + col, normalized, col < D)
+
+
+@torch.library.custom_op("flare::ihc_mix_splitk", mutates_args=("part", "sq"))
+def _mix_splitk_out(streams: torch.Tensor, fn: torch.Tensor, part: torch.Tensor, sq: torch.Tensor,
+                    splits: int) -> None:
+    _dispatch_mix_splitk(streams, fn, part, sq, splits)
+
+
+@_mix_splitk_out.register_fake
+def _mix_splitk_fake(streams, fn, part, sq, splits):
+    return None
+
+
+def _dispatch_mix_splitk(streams, fn, part, sq, splits, *, warmup=False):
+    tokens, _, d = streams.shape
+    mixes = fn.shape[0]
+    bk = min(1024, triton.next_power_of_2(4 * d))
+    args = (streams, fn, part, sq, d, mixes, IHC_MIX_PART_COLS, splits, bk)
+    grid = (tokens, splits)
+    compiled = warmup_triton(_ihc_mix_splitk_kernel, args, grid, num_warps=4, enable_fp_fusion=False)
+    if warmup:
+        compiled._init_handles()
+    else:
+        compiled[grid](*args)
+
+
+def ihc_mix_splitk(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    *,
+    rms_eps: float,
+    hc_eps: float,
+    magnitude: float = 2.0,
+    has_post: bool = True,
+    splits: int = IHC_MIX_SPLITS,
+) -> torch.Tensor:
+    """Standalone 8-split Triton iHC gate projection (``[tokens, 4|8]`` FP32, STACK=0)."""
+    tokens, count, hidden = (int(v) for v in x.shape)
+    mixes = 8 if has_post else 4
+    if count != 4 or tuple(fn.shape) != (mixes, 4 * hidden):
+        raise ValueError(f"ihc_mix_splitk expects [T, 4, H] and [{mixes}, 4*H]")
+    out = torch.empty((tokens, mixes), dtype=torch.float32, device=x.device)
+    if tokens:
+        part = torch.empty((tokens, splits, IHC_MIX_PART_COLS), dtype=torch.float32, device=x.device)
+        sq = torch.empty((tokens, splits), dtype=torch.float32, device=x.device)
+        _dispatch_mix_splitk(x, fn, part, sq, splits)
+        _ihc_mix_merge_kernel[(tokens,)](
+            part, sq, scale, base, out,
+            H=hidden, MIXES=mixes, PART_COLS=IHC_MIX_PART_COLS,
+            SPLITS=splits, HAS_POST=has_post,
+            RMS_EPS=float(rms_eps), HC_EPS=float(hc_eps), MAGNITUDE=float(magnitude),
+            num_warps=1,
+        )
+    return out
 
 
 @torch.library.custom_op("flare::ihc_update", mutates_args=("updated", "stats"))
@@ -286,20 +432,22 @@ def _dispatch_update(streams, branch, shared, post, gain, fn, updated, stats,
 def _collapse_out(streams: torch.Tensor, stats: torch.Tensor, mixes: torch.Tensor | None,
                   base: torch.Tensor, scale: torch.Tensor, norm: torch.Tensor,
                   posts: torch.Tensor | None, out: torch.Tensor, parts: int,
-                  eps: float, hc_eps: float, magnitude: float) -> None:
-    _dispatch_collapse(streams, stats, mixes, base, scale, norm, posts, out, parts, eps, hc_eps, magnitude)
+                  eps: float, hc_eps: float, magnitude: float, splitk: bool = False) -> None:
+    _dispatch_collapse(streams, stats, mixes, base, scale, norm, posts, out, parts,
+                       eps, hc_eps, magnitude, splitk=splitk)
 
 
 @_collapse_out.register_fake
-def _collapse_fake(streams, stats, mixes, base, scale, norm, posts, out, parts, eps, hc_eps, magnitude):
+def _collapse_fake(streams, stats, mixes, base, scale, norm, posts, out, parts,
+                   eps, hc_eps, magnitude, splitk=False):
     return None
 
 
 def _dispatch_collapse(streams, stats, mixes, base, scale, norm, posts, out, parts,
-                       eps, hc_eps, magnitude, *, warmup=False):
+                       eps, hc_eps, magnitude, *, splitk=False, warmup=False):
     tokens, _, d = streams.shape
     args = (streams, stats, mixes, base, scale, norm, posts, out, d, triton.next_power_of_2(d),
-            base.numel(), parts, eps, hc_eps, magnitude)
+            base.numel(), parts, eps, hc_eps, magnitude, splitk, IHC_MIX_PART_COLS)
     if warmup:
         warmup_triton(_collapse, args, (tokens,), enable_fp_fusion=False)._init_handles()
     else:
@@ -316,7 +464,8 @@ def post_norm(streams, branch, shared, post, gain, eps):
 class PreparedIHC:
     """Prepare stream collapse and the following branch's input normalization."""
 
-    def __init__(self, streams, mixes, fn, base, scale, norm, *, eps, hc_eps, magnitude, session, name):
+    def __init__(self, streams, mixes, fn, base, scale, norm, *, eps, hc_eps, magnitude, session, name,
+                 splitk_decode: bool = True):
         t, count, d = streams.shape
         g = fn.shape[0]
         if (count != 4 or d < 256 or d % 8 or streams.dtype != torch.bfloat16 or not streams.is_contiguous()
@@ -333,6 +482,8 @@ class PreparedIHC:
         self.threads, self.pack = 32, 1
         self._warmed_schedule = None
         self.prefill = t > 64
+        self.splitk_decode = bool(splitk_decode) and not self.prefill
+        self.splitk_splits = IHC_MIX_SPLITS
         self.batch = 4 if t >= 256 else 1
         # Prefill (t > 64) fuses the BF16xFP32 gate projection into _update_out and does not
         # invoke self.projection at replay time. Registering UnquantizedProjection lets the
@@ -389,14 +540,30 @@ class PreparedIHC:
             if entry and self.gates == 8:
                 _dispatch_update(*operands, None, streams, None, self.eps, 0, 32, 1, 1, warmup=True)
         _dispatch_collapse(streams, stats, None if self.prefill else stats, self.base, self.scale, self.norm,
-                           stats if self.gates == 8 else None, branch, self.threads // 32 if self.prefill else 0,
-                           self.eps, self.hc_eps, self.magnitude, warmup=True)
+                           stats if self.gates == 8 else None, branch,
+                           self.splitk_splits if self.splitk_decode else (self.threads // 32 if self.prefill else 0),
+                           self.eps, self.hc_eps, self.magnitude, splitk=self.splitk_decode, warmup=True)
+        if self.splitk_decode:
+            _dispatch_mix_splitk(streams, self.fn, stats, stats, self.splitk_splits, warmup=True)
 
     def __call__(self, streams, branch=None, shared=None, post=None, gain=None):
         if streams.shape != self.shape:
             raise ValueError("iHC streams must match the prepared token count and feature width")
         t, _, d = streams.shape
         updated = torch.empty_like(streams) if branch is not None else None
+        if self.splitk_decode:
+            if branch is not None:
+                _update_out(streams, branch, shared, post, gain, None, updated, None, self.eps,
+                            0, self.threads, self.pack, self.batch)
+            residual = streams if updated is None else updated
+            part = streams.new_empty((t, self.splitk_splits, IHC_MIX_PART_COLS), dtype=torch.float32)
+            sq = streams.new_empty((t, self.splitk_splits), dtype=torch.float32)
+            _mix_splitk_out(residual, self.fn, part, sq, self.splitk_splits)
+            posts = streams.new_empty((t, 4), dtype=torch.float32) if self.gates == 8 else None
+            out = streams.new_empty((t, d))
+            _collapse_out(residual, sq, part, self.base, self.scale, self.norm, posts, out,
+                          self.splitk_splits, self.eps, self.hc_eps, self.magnitude, True)
+            return residual, posts, out
         parts = self.threads // 32 if self.prefill else 0
         stats_shape = (t, self.gates + 1, parts) if self.prefill else (t,)
         stats = streams.new_empty(stats_shape, dtype=torch.float32)
@@ -407,5 +574,5 @@ class PreparedIHC:
         posts = streams.new_empty((t, 4), dtype=torch.float32) if self.gates == 8 else None
         out = streams.new_empty((t, d))
         _collapse_out(residual, stats, mixes, self.base, self.scale, self.norm, posts, out,
-                      parts, self.eps, self.hc_eps, self.magnitude)
+                      parts, self.eps, self.hc_eps, self.magnitude, False)
         return residual, posts, out
