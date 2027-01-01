@@ -51,7 +51,7 @@ def _fake_weights(*, groups: int = 2, group_width: int = 512, rank: int = 128, h
 _DEFAULT_SESSION = object()
 
 
-def _build_projection(monkeypatch, mode: str, *, session=_DEFAULT_SESSION):
+def _build_projection(monkeypatch, mode: str, *, session=_DEFAULT_SESSION, tuple_source: bool = False):
     tokens, groups, heads_per_group, nope_dim, rope_dim, hidden = 16, 2, 1, 448, 64, 256
     group_width = heads_per_group * (nope_dim + rope_dim)
     captured = {}
@@ -79,14 +79,20 @@ def _build_projection(monkeypatch, mode: str, *, session=_DEFAULT_SESSION):
     session = object() if session is _DEFAULT_SESSION else session
 
     if mode == "prequantized":
-        val_shape, sr_shape, sm_shape = _stub_input_storage_shapes(tokens, groups, group_width)
+        pq_groups = 1 if tuple_source else groups
+        if tuple_source:
+            weights = _fake_weights(groups=pq_groups, group_width=group_width, hidden=hidden)
+        val_shape, sr_shape, sm_shape = _stub_input_storage_shapes(tokens, pq_groups, group_width)
         bases = (
             torch.zeros(val_shape, dtype=torch.float8_e4m3fn),
             torch.zeros(sr_shape, dtype=torch.uint8),
             torch.zeros(sm_shape, dtype=torch.uint8),
         )
-        source = _stub_input_rows_from_bases(*bases, groups=groups)
-        source.values = torch.zeros((tokens, group_width), dtype=torch.float8_e4m3fn)
+        if tuple_source:
+            source = bases
+        else:
+            source = _stub_input_rows_from_bases(*bases, groups=pq_groups)
+            source.values = torch.zeros((tokens, group_width), dtype=torch.float8_e4m3fn)
         attention_output.PreparedGroupedOutputProjection(
             source, weights, output, session=session, name="test.wo.prequant",
             workspace=None, prequantized=True,
@@ -127,6 +133,8 @@ def _build_projection(monkeypatch, mode: str, *, session=_DEFAULT_SESSION):
         run_inv_rope=lambda _binding: None,
         run_prequantized=_run_prequantized,
     )
+    state.prepare_call = captured["prepare_call"]
+    state.weights = weights
     return captured["benchmark_call"], state, bound_inputs, source, output
 
 
@@ -236,3 +244,27 @@ def test_benchmark_accepts_session_none_without_error(monkeypatch, mode):
         vals, _sr, _sm, seed_vals, _rows, _out = first.owners[0].items
         assert vals.dtype == seed_vals.dtype == torch.float8_e4m3fn
     first.produce()
+
+
+def test_prequantized_tuple_source_constructs_and_reuses_candidate_inputs(monkeypatch):
+    """Prequantized tuple-base construction resolves candidate_inputs and forwards converted rows."""
+    benchmark_call, state, bound_inputs, bases, output = _build_projection(
+        monkeypatch, "prequantized", tuple_source=True,
+    )
+
+    prepared = state.prepare_call(state)
+    prepared.run()
+    assert len(bound_inputs) == 1
+    assert all(a is b for a, b in zip(bound_inputs[0]["x_q"].bases, bases, strict=True))
+    assert bound_inputs[0]["weights"] is state.weights
+    assert bound_inputs[0]["out"] is output
+
+    bench_a = benchmark_call(state)
+    bench_b = benchmark_call(state)
+    assert isinstance(bench_a.owners[0], attention_output._BenchmarkFixture)
+    assert bench_a.owners[0] is bench_b.owners[0]
+    vals, _sr, _sm, seed_vals, _rows, _out = bench_a.owners[0].items
+    assert seed_vals.float().count_nonzero() > 0
+    vals.zero_()
+    bench_a.produce()
+    assert torch.equal(vals.view(torch.uint8), seed_vals.view(torch.uint8))
