@@ -34,6 +34,7 @@ from hyperflare_recipes.recipes.mistral5.gdp import (
     PreparedGDP,
     _gdp_benchmark_call,
     _prepare_gdp_binding,
+    gdp_prefill_supports_fused_short_conv,
 )
 from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool, PAGE_TOKENS
 from hyperflare_recipes.recipes.mistral5.weights import GDPWeights
@@ -1031,7 +1032,8 @@ def test_prepared_gdp_borrowed_and_fallback_benchmark_call_cuda(
         )
 
         report = session.tune()
-        assert len(checked_ops) == 6
+        expected_ops = 5 if gdp_prefill_supports_fused_short_conv(gdp_cfg) else 6
+        assert len(checked_ops) == expected_ops
         if registered:
             assert report["borrowed_benchmark_bytes"] == pool.reserved_backing.nbytes
             assert report["allocated_shared_benchmark_bytes"] == 0
