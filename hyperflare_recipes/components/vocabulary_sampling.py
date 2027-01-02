@@ -276,6 +276,7 @@ def _score_tiles_markov_batched(
     STEP: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
+    CHUNK: tl.constexpr = 64,
     HAS_LIMITS: tl.constexpr = False,
     HAS_GATE: tl.constexpr = False,
 ):
@@ -316,8 +317,8 @@ def _score_tiles_markov_batched(
     preds = tl.minimum(tl.maximum(preds, 0), VOCAB - 1).to(tl.int64)
 
     acc = tl.zeros((BLOCK, 16), dtype=tl.float32)
-    for start in tl.static_range(0, RANK, 64):
-        col_k = start + tl.arange(0, 64)
+    for start in tl.static_range(0, RANK, CHUNK):
+        col_k = start + tl.arange(0, CHUNK)
         w = tl.load(
             Head + local_id[:, None].to(tl.int64) * RANK + col_k[None, :],
             present_base[:, None],
@@ -566,6 +567,134 @@ def _finish_distribution(
             denom = tl.where(total > 0.0, total * total, 1.0)
             conf = tl.minimum(tl.maximum(total2 / denom, 0.0), 1.0)
             tl.store(Confidence + row * WIDTH + position, tl.where(valid, conf, 0.0))
+
+
+@triton.jit
+def _resolve_proposal_step(
+    Gathered,
+    Valid,
+    Tokens,
+    Confidence,
+    StepMax,
+    StepTotal,
+    Limits,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Gate,
+    WIDTH: tl.constexpr,
+    ACTIVE_STEPS: tl.constexpr,
+    STEP: tl.constexpr,
+    WORLD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    RANK_PAD: tl.constexpr,
+    HAS_LIMITS: tl.constexpr = False,
+    HAS_CONFIDENCE: tl.constexpr = False,
+    HAS_GATE: tl.constexpr = False,
+):
+    """Resolve one proposal step's sampled token and normalization scalars from gathered rank summaries."""
+    if HAS_GATE:
+        if tl.load(Gate) == 0:
+            return
+    row = tl.program_id(0)
+    if HAS_LIMITS:
+        if STEP >= tl.load(Limits + row) - 1:
+            tl.store(Valid + row * WIDTH + STEP, False)
+            tl.store(Tokens + row * WIDTH + STEP, 0)
+            if HAS_CONFIDENCE:
+                tl.store(Confidence + row * WIDTH + STEP, 0.0)
+            tl.store(StepMax + row * ACTIVE_STEPS + STEP, 0.0)
+            tl.store(StepTotal + row * ACTIVE_STEPS + STEP, 1.0)
+            return
+    rank = tl.arange(0, RANK_PAD)
+    records = Gathered + (row * WORLD + rank) * _WORDS
+    maxima = tl.load(records, rank < WORLD, other=-float("inf"))
+    masses = tl.load(records + 1, rank < WORLD, other=0.0)
+    maximum = tl.max(maxima, 0)
+    origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
+    scale = tl.exp(maxima - origin)
+    total = tl.sum(masses * scale, 0)
+    invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
+    valid = (
+        (tl.abs(maximum) < float("inf"))
+        & (total > 0)
+        & (total < float("inf"))
+        & (invalid == 0)
+        & _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+    )
+    winners = tl.load(records + 2, rank < WORLD, other=-float("inf"))
+    winning_rank = tl.argmax(winners, 0, tie_break_left=True)
+    ids = tl.load(records + 3, rank < WORLD, other=0.0)
+    token = tl.sum(tl.where(rank == winning_rank, ids, 0.0), 0).to(tl.int64)
+    tl.store(StepMax + row * ACTIVE_STEPS + STEP, maximum)
+    tl.store(StepTotal + row * ACTIVE_STEPS + STEP, total)
+    tl.store(Valid + row * WIDTH + STEP, valid)
+    tl.store(Tokens + row * WIDTH + STEP, tl.where(valid, token, 0))
+    if HAS_CONFIDENCE:
+        masses2 = tl.load(records + 5, rank < WORLD, other=0.0)
+        total2 = tl.sum(masses2 * scale * scale, 0)
+        denom = tl.where(total > 0.0, total * total, 1.0)
+        conf = tl.minimum(tl.maximum(total2 / denom, 0.0), 1.0)
+        tl.store(Confidence + row * WIDTH + STEP, tl.where(valid, conf, 0.0))
+
+
+@triton.jit
+def _normalize_proposal_steps(
+    VocabularyOffset,
+    Probabilities,
+    StepMax,
+    StepTotal,
+    Valid,
+    TileMass,
+    Limits,
+    StepGates,
+    LOCAL: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ACTIVE_STEPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    HAS_MASSES: tl.constexpr = False,
+    HAS_LIMITS: tl.constexpr = False,
+    HAS_GATE: tl.constexpr = False,
+):
+    """Normalize all active proposal steps in one batched pass after sequential sampling completes."""
+    tile, dist = tl.program_id(0), tl.program_id(1)
+    row = dist // ACTIVE_STEPS
+    step = dist % ACTIVE_STEPS
+    if HAS_GATE:
+        if tl.load(StepGates + step * 4) == 0:
+            return
+    if HAS_LIMITS:
+        if step >= tl.load(Limits + row) - 1:
+            if HAS_MASSES:
+                tl.store(TileMass + (row * WIDTH + step) * BLOCKS + tile, 0.0)
+            return
+    valid = tl.load(Valid + row * WIDTH + step) != 0
+    maximum = tl.load(StepMax + row * ACTIVE_STEPS + step)
+    total = tl.load(StepTotal + row * ACTIVE_STEPS + step)
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    token_id = tl.load(VocabularyOffset) + col
+    destination = Probabilities + (row * WIDTH + step) * LOCAL + col
+    score = tl.load(destination, col < LOCAL, other=-float("inf"))
+    probability = tl.exp(score - maximum) / total
+    final_prob = tl.where(valid, probability, (token_id == 0).to(tl.float32))
+    tl.store(destination, final_prob, col < LOCAL)
+    if HAS_MASSES:
+        masked_prob = tl.where(col < LOCAL, final_prob, 0.0)
+        bad_prob = (
+            tl.sum(
+                ((masked_prob < 0) | (masked_prob != masked_prob) | (masked_prob == float("inf"))).to(tl.int32), 0
+            )
+            != 0
+        )
+        tl.store(
+            TileMass + (row * WIDTH + step) * BLOCKS + tile,
+            tl.where(bad_prob, float("nan"), tl.sum(masked_prob, 0)),
+        )
 
 
 @triton.jit
@@ -863,6 +992,12 @@ def _complete_block(
     tl.store(Increment + row, tl.where(valid, RESERVATION, 0))
 
 
+def _device_sm_count(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    return int(torch.cuda.get_device_properties(device).multi_processor_count)
+
+
 class PreparedVocabularySoftmax:
     """Full-softmax or greedy target distributions, retaining only local FP32 p.
 
@@ -1003,12 +1138,46 @@ class PreparedVocabularySoftmax:
         self.embedding, self.head, self.scale, self.pending = embedding, values, scale, pending
         self.seeds, self.offsets, self.tokens, self.sample = seeds, offsets, tokens, sample
         self.step_gated = bool(sample and self.has_token_limits and self.width > 1)
+        self.use_batched_markov = bool(self.markov and self.sample and values.shape[1] >= 64 and (b >= 2 or not fp8))
+        # Halving the Markov score tile to 128 tokens increases SM wave fill on sharded
+        # vocabularies (e.g. TP4 local=32,320) and lowers BF16 register pressure, while
+        # keeping 256-token tiles on large FP8 shards (>65,536 tokens) avoids CTA
+        # oversubscription. Large shards (>65,536 tokens) also retain up to 8 rows per
+        # CTA across both FP8 and BF16 so head weights exceeding L2 are not re-read twice
+        # from DRAM. CHUNK=128 is gated on sm_count >= 64 because its larger shared-memory
+        # staging lowers occupancy on 48-SM GPUs such as GB10.
+        self.compact_markov_tile = bool(self.use_batched_markov and (local <= 65536 or not fp8))
+        self.score_block = 128 if self.compact_markov_tile else 256
+        self.score_blocks = triton.cdiv(local, self.score_block)
+        self.markov_rows_per_cta = (
+            (min(b, 8) if (local > 65536 or (not fp8 and b >= 16)) else min(b, 4))
+            if self.use_batched_markov
+            else 1
+        )
+        markov_rank = 64 if values is None else values.shape[1]
+        sm_count = _device_sm_count(device)
+        self.markov_chunk = (
+            128
+            if (
+                self.compact_markov_tile
+                and fp8
+                and b <= 8
+                and sm_count >= 64
+                and markov_rank >= 128
+                and markov_rank % 128 == 0
+            )
+            else 64
+        )
+        self.deferred_normalize = bool(self.sample and self.active_steps > 1)
         summary_rows = b if sample else b * w
         scratch_spec = dict(
-            partials=((summary_rows, 6, blocks), torch.float32),
+            partials=((summary_rows, 6, self.score_blocks), torch.float32),
             summary=((summary_rows, SUMMARY_WORDS), torch.float32),
             gathered=((summary_rows, world * SUMMARY_WORDS), torch.float32),
         )
+        if self.deferred_normalize:
+            scratch_spec["step_max"] = ((b, self.active_steps), torch.float32)
+            scratch_spec["step_total"] = ((b, self.active_steps), torch.float32)
         if self.step_gated:
             scratch_spec["step_gates"] = ((self.width, 4), torch.int32)
         self.scratch = bind_scratch(
@@ -1032,14 +1201,19 @@ class PreparedVocabularySoftmax:
         )
         self.step_gate_kernel = None
         self.steps = None
+        self.resolve_steps = None
+        self.batch_normalize = None
 
     def prepare(self):
         from ignition.components.sampling import RUNNING
 
         b, w, local, s, state = self.batch, self.width, self.local, self.scratch, self.state
         blocks = triton.cdiv(local, 256)
-        use_batched_markov = self.markov and self.sample and b >= 2 and self.head.shape[1] >= 64
-        rows_per_cta = min(b, 8) if use_batched_markov else 1
+        score_block = self.score_block
+        score_blocks = self.score_blocks
+        use_batched_markov = self.use_batched_markov
+        rows_per_cta = self.markov_rows_per_cta
+        markov_chunk = self.markov_chunk
         if self.step_gated:
             self.step_gate_kernel = prepare_triton(
                 _prepare_proposal_step_gates,
@@ -1068,6 +1242,7 @@ class PreparedVocabularySoftmax:
                 num_warps=4,
             )
         steps = []
+        resolve_steps = []
         logit_step_stride = 0 if self.has_indices else self.logits.stride(1)
         for step in range(self.active_steps if self.sample else 1):
             summary_rows = b if self.sample else b * w
@@ -1108,7 +1283,7 @@ class PreparedVocabularySoftmax:
                 WIDTH=w,
                 DRAFTS=self.candidates.shape[1],
                 PREFIX=step if self.sample else w - 1,
-                BLOCKS=blocks,
+                BLOCKS=score_blocks,
                 CAPACITY=state.capacity,
                 BATCH=b,
                 RUNNING=RUNNING,
@@ -1117,7 +1292,7 @@ class PreparedVocabularySoftmax:
                 FP8=self.scale is not None,
                 SAMPLE=self.sample,
                 STEP=step,
-                BLOCK=256,
+                BLOCK=score_block,
                 HAS_LIMITS=self.has_token_limits,
                 HAS_GATE=self.step_gated,
                 num_warps=4,
@@ -1127,15 +1302,16 @@ class PreparedVocabularySoftmax:
                 score = prepare_triton(
                     _score_tiles_markov_batched,
                     (*score_prefix_args, step_gate_arg, *score_stride_args),
-                    (blocks, triton.cdiv(b, rows_per_cta), 1),
+                    (score_blocks, triton.cdiv(b, rows_per_cta), 1),
                     ROWS_PER_CTA=rows_per_cta,
+                    CHUNK=markov_chunk,
                     **score_kwargs,
                 )
             else:
                 score = prepare_triton(
                     _score_tiles,
                     (*score_prefix_args, self.sample_indices, self.sample_limits, step_gate_arg, *score_stride_args),
-                    (blocks, summary_rows, 1),
+                    (score_blocks, summary_rows, 1),
                     HAS_INDICES=self.has_indices,
                     **score_kwargs,
                 )
@@ -1143,8 +1319,8 @@ class PreparedVocabularySoftmax:
                 _softmax_records,
                 (s["partials"], s["summary"], step_gate_arg),
                 (summary_rows, 1, 1),
-                BLOCKS=blocks,
-                PAD=triton.next_power_of_2(blocks),
+                BLOCKS=score_blocks,
+                PAD=triton.next_power_of_2(score_blocks),
                 HAS_GATE=self.step_gated,
                 num_warps=4,
             )
@@ -1191,7 +1367,67 @@ class PreparedVocabularySoftmax:
                 enable_fp_fusion=False,
             )
             steps.append((score, summary, normalize))
+            if self.deferred_normalize:
+                resolve = prepare_triton(
+                    _resolve_proposal_step,
+                    (
+                        s["gathered"],
+                        self.valid,
+                        self.tokens,
+                        self.confidence,
+                        s["step_max"],
+                        s["step_total"],
+                        self.limits,
+                        self.slots,
+                        self.generations,
+                        self.live_rows,
+                        state.generation,
+                        state.status,
+                        step_gate_arg,
+                    ),
+                    (b, 1, 1),
+                    WIDTH=w,
+                    ACTIVE_STEPS=self.active_steps,
+                    STEP=step,
+                    WORLD=self.world,
+                    CAPACITY=state.capacity,
+                    BATCH=b,
+                    RUNNING=RUNNING,
+                    RANK_PAD=triton.next_power_of_2(self.world),
+                    HAS_LIMITS=self.has_token_limits,
+                    HAS_CONFIDENCE=self.has_confidence,
+                    HAS_GATE=self.step_gated,
+                    num_warps=1,
+                    enable_fp_fusion=False,
+                )
+                resolve_steps.append(resolve)
         self.steps = tuple(steps)
+        if self.deferred_normalize:
+            self.resolve_steps = tuple(resolve_steps)
+            self.batch_normalize = prepare_triton(
+                _normalize_proposal_steps,
+                (
+                    self.vocabulary_offset,
+                    self.probabilities,
+                    s["step_max"],
+                    s["step_total"],
+                    self.valid,
+                    self.tile_masses,
+                    self.limits,
+                    s["step_gates"] if self.step_gated else None,
+                ),
+                (blocks, b * self.active_steps, 1),
+                LOCAL=local,
+                WIDTH=w,
+                ACTIVE_STEPS=self.active_steps,
+                BLOCK=256,
+                BLOCKS=blocks,
+                HAS_MASSES=self.has_masses,
+                HAS_LIMITS=self.has_token_limits,
+                HAS_GATE=self.step_gated,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
 
     def functional(self, *, session):
         if self.steps is None:
@@ -1216,6 +1452,16 @@ class PreparedVocabularySoftmax:
                 operation.local_slots = tuple((index, names[id(value)]) for index, value in enumerate(operation.args)
                                               if id(value) in names)
                 operation.args = tuple(None if id(value) in names else value for value in operation.args)
+        if self.resolve_steps is not None:
+            for operation in self.resolve_steps:
+                operation.local_slots = tuple((index, names[id(value)]) for index, value in enumerate(operation.args)
+                                              if id(value) in names)
+                operation.args = tuple(None if id(value) in names else value for value in operation.args)
+        if self.batch_normalize is not None:
+            op = self.batch_normalize
+            op.local_slots = tuple((index, names[id(value)]) for index, value in enumerate(op.args)
+                                   if id(value) in names)
+            op.args = tuple(None if id(value) in names else value for value in op.args)
         self.gather.functional(session=session)
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
@@ -1261,7 +1507,7 @@ class PreparedVocabularySoftmax:
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
-            step_gates=step_gates, start_step=0)
+            step_gates=step_gates, start_step=0, deferred=self.deferred_normalize)
 
     def run_step(self, step, logits, candidates, *, pending=None, seeds=None, offsets=None,
                  probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
@@ -1275,11 +1521,11 @@ class PreparedVocabularySoftmax:
             tile_masses=tile_masses, token_limits=token_limits,
             confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
-            step_gates=step_gates, start_step=step)
+            step_gates=step_gates, start_step=step, deferred=False)
 
     def _run_steps(self, steps, logits, candidates, *, pending, seeds, offsets, probabilities, valid, tokens,
                    tile_masses=None, token_limits=None, confidence=None,
-                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0):
+                   sample_indices=None, sample_limits=None, step_gates=None, start_step=0, deferred=False):
         if (token_limits is not None) != self.has_token_limits:
             raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
         if self.has_masses and tile_masses is None:
@@ -1295,6 +1541,8 @@ class PreparedVocabularySoftmax:
             "tile_masses", "confidence",
             "sample_indices", "sample_limits",
         }
+        if not deferred:
+            skip.update(("step_max", "step_total"))
         if step_gates is not None:
             skip.add("step_gates")
         local = {name: torch.empty(shape, dtype=dtype, device=logits.device)
@@ -1336,10 +1584,17 @@ class PreparedVocabularySoftmax:
                     args[index] = local[name]
                 launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
             local["gathered"] = self.gather(local["summary"], gate=step_gate)
-            args = list(normalize.args)
-            for index, name in normalize.local_slots:
+            post_op = self.resolve_steps[step_idx] if deferred else normalize
+            args = list(post_op.args)
+            for index, name in post_op.local_slots:
                 args[index] = local[name]
-            launch_triton(normalize.kernel, normalize.compiled, tuple(args), normalize.grid, **normalize.options)
+            launch_triton(post_op.kernel, post_op.compiled, tuple(args), post_op.grid, **post_op.options)
+        if deferred:
+            op = self.batch_normalize
+            args = list(op.args)
+            for index, name in op.local_slots:
+                args[index] = local[name]
+            launch_triton(op.kernel, op.compiled, tuple(args), op.grid, **op.options)
         return local["probabilities"], local["valid"], local.get("tokens")
 
     def __call__(self):
@@ -1352,7 +1607,12 @@ class PreparedVocabularySoftmax:
             score()
             summary()
             self.gather(self.scratch["summary"], gate=step_gate)
-            normalize()
+            if self.deferred_normalize:
+                self.resolve_steps[step_idx]()
+            else:
+                normalize()
+        if self.deferred_normalize:
+            self.batch_normalize()
         return self.probabilities
 
 
